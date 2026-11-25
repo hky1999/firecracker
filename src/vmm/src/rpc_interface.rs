@@ -223,6 +223,8 @@ pub enum VmmActionError {
     DeviceNotFound,
     /// Cannot unplug root device
     CannotUnplugRootDevice,
+    /// Cannot unplug the sealed checkpoint drive
+    CannotUnplugSealedDevice,
     /// PCI is not enabled
     PciNotEnabled,
     /// PCI manager error: {0}

@@ -49,6 +49,9 @@ pub(crate) struct SubmissionQueue {
 
     // Number of ops yet to be submitted.
     to_submit: u32,
+    // Test-only limits on the next enter calls, or injected syscall errors.
+    #[cfg(test)]
+    pub(crate) steps: std::collections::VecDeque<std::io::Result<(u32, u32)>>,
 }
 
 impl SubmissionQueue {
@@ -79,6 +82,8 @@ impl SubmissionQueue {
             ring,
             sqes,
             to_submit: 0,
+            #[cfg(test)]
+            steps: Default::default(),
         })
     }
 
@@ -119,11 +124,25 @@ impl SubmissionQueue {
         Ok(())
     }
 
+    pub(crate) fn to_submit(&self) -> u32 {
+        self.to_submit
+    }
+
     pub(crate) fn submit(&mut self, min_complete: u32) -> Result<u32, SQueueError> {
         if self.to_submit == 0 && min_complete == 0 {
             // Nothing to submit and nothing to wait for.
             return Ok(0);
         }
+
+        let count = self.to_submit;
+        #[cfg(test)]
+        let (count, min_complete) = match self.steps.pop_front() {
+            Some(step) => {
+                let (submit, wait) = step?;
+                (submit.min(count), wait.min(min_complete))
+            }
+            None => (count, min_complete),
+        };
 
         let mut flags = 0;
 
@@ -135,7 +154,7 @@ impl SubmissionQueue {
             libc::syscall(
                 libc::SYS_io_uring_enter,
                 self.io_uring_fd,
-                self.to_submit,
+                count,
                 min_complete,
                 flags,
                 std::ptr::null::<libc::sigset_t>(),

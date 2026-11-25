@@ -1,0 +1,527 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run with python3 -m unittest discover -s tools/sealed-block."""
+
+import errno
+import fcntl
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from socketserver import UnixStreamServer
+from unittest.mock import patch
+
+import checkpoint as cp
+
+
+class CaptureTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.parent = self.root / "G0"
+        self.parent.mkdir()
+        self.original = b"a" * 8192
+        for name in ("overlay.ext4", "memory"):
+            (self.parent / name).write_bytes(self.original)
+        (self.parent / "vmstate").write_bytes(b"state-0")
+        self.work = self.root / "B"
+        cp.init(self.work, self.parent / "overlay.ext4", self.parent)
+
+    def test_publish_retry_after_local_merge_failure(self):
+        target = self.root / "G1"
+        with (
+            (self.work / "epochs").open("r+b") as f,
+            cp.mmap.mmap(f.fileno(), 0) as table,
+        ):
+            words = cp.Words(table)
+            state = json.loads((self.work / "state.json").read_text())
+            delta = self.work / cp.UPPERS[0]
+            with delta.open("r+b") as f:
+                f.seek(512)
+                f.write(bytes(512))
+            table[4097] = 1
+            capture = self.work / "capture-1"
+            capture.mkdir()
+            cp.resize(capture / "memory", 8192)
+            with (capture / "memory").open("r+b") as f:
+                f.write(b"x" * 4096)
+            (capture / "vmstate").write_bytes(b"state-1")
+            state["pending"] = {"id": "capture", "target": str(target), "generation": 1}
+            words.set(cp.SUBMITTED, 1)
+            words.set(cp.VERIFIED, 1)
+            words.set(0, 2)
+            with (
+                patch.object(cp, "merge", side_effect=OSError("injected")),
+                self.assertRaises(OSError),
+            ):
+                cp.finish(self.work, words, state)
+            self.assertEqual(words.get(4), 0)
+            self.assertTrue(capture.is_dir())
+            self.assertEqual(
+                (target / "overlay.ext4").read_bytes(),
+                self.original[:512] + bytes(512) + self.original[1024:],
+            )
+            self.assertEqual(
+                (target / "memory").read_bytes(), b"x" * 4096 + self.original[4096:]
+            )
+            self.assertEqual((target / "vmstate").read_bytes(), b"state-1")
+            inode = target.stat().st_ino
+            with patch.object(cp, "merge") as merge:
+                cp.finish(self.work, words, state)
+                merge.assert_called_once()
+            self.assertEqual(words.get(4), 1)
+            self.assertEqual(target.stat().st_ino, inode)
+            self.assertFalse(capture.exists())
+            self.assertEqual((self.parent / "overlay.ext4").read_bytes(), self.original)
+            self.assertEqual(
+                json.loads((self.work / "state.json").read_text())["parent"],
+                str(target),
+            )
+
+    def state(self):
+        return json.loads((self.work / "state.json").read_text())
+
+    def words(self):
+        with (self.work / "epochs").open("r+b") as f:
+            table = cp.mmap.mmap(f.fileno(), 0)
+        self.addCleanup(table.close)
+        return cp.Words(table)
+
+    def serve(
+        self, words, responses, *, acknowledge=True, verify=True, fail_write=None
+    ):
+        words.set(12, 1)
+        calls = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def handle_api(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                calls.append((self.command, self.path, body, words.get(0)))
+                status = next(responses)
+                if status == 204 and acknowledge:
+                    words.set(cp.ACK, words.get(0))
+                if self.path == "/snapshot/create" and status == 204:
+                    for name, data in [
+                        ("snapshot_path", b"snapshot"),
+                        ("mem_file_path", b"x" * 8192),
+                    ]:
+                        with Path(body[name]).open("wb") as writer:
+                            writer.write(data)
+                            writer.flush()
+                            # An immediate write error still fails the PUT.
+                            if name == fail_write:
+                                status = 500
+                                break
+                    else:
+                        words.set(cp.SUBMITTED, words.get(0))
+                if verify and body.get("state") == "Resumed":
+                    words.set(cp.VERIFIED, words.get(cp.SUBMITTED))
+                self.send_response(status)
+                self.end_headers()
+
+            do_PATCH = do_PUT = handle_api
+
+        sock = self.root / "api"
+        server = UnixStreamServer(str(sock), Handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return sock, calls
+
+    def test_preallocated_header(self):
+        table = (self.work / "epochs").stat()
+        self.assertEqual(table.st_size, 4096 + 2 * (8192 // cp.SECTOR))
+        self.assertGreaterEqual(table.st_blocks * 512, table.st_size)
+        words = self.words()
+        self.assertEqual([words.get(i) for i in (0, 4, 8, 12)], [1, 0, 0, 0])
+        self.assertEqual([words.get(i) for i in (24, 28, 32, 36)], [0, 0, 0, 1])
+
+    def test_preallocation_required(self):
+        for err, exc in [(errno.EOPNOTSUPP, RuntimeError), (errno.ENOSPC, OSError)]:
+            path = self.root / str(err)
+            with (
+                patch.object(
+                    os, "posix_fallocate", side_effect=OSError(err, os.strerror(err))
+                ),
+                self.assertRaises(exc),
+            ):
+                cp.init(path, self.parent / "overlay.ext4", self.parent)
+            self.assertFalse((path / "state.json").exists())
+
+    def test_checkpoint_retries_connection_and_pause_errors(self):
+        words = self.words()
+        target = self.root / "G1"
+        state = self.state()
+        sock, calls = self.serve(words, iter([500, 204, 204, 204]))
+        for path in [self.root / "missing", sock]:
+            with self.assertRaises(OSError):
+                cp.checkpoint(self.work, words, state, target, path)
+            self.assertNotIn("pending", state)
+            self.assertEqual(state, self.state())
+            self.assertFalse((self.work / "capture-1").exists())
+            self.assertEqual(words.get(0), 1)
+
+        cp.checkpoint(self.work, words, state, target, sock)
+        self.assertEqual(state, self.state())
+        self.assertEqual(state["pending"]["generation"], 1)
+        self.assertEqual(calls[0], ("PATCH", "/vm", {"state": "Paused"}, 1))
+        self.assertEqual(calls[1], calls[0])
+        self.assertEqual(calls[2][:2], ("PUT", "/snapshot/create"))
+        self.assertEqual(calls[2][2]["snapshot_type"], "Diff")
+        self.assertIs(calls[2][2]["deferred_sync"], True)
+        self.assertEqual(calls[2][3], 1)
+        self.assertEqual(calls[3], ("PATCH", "/vm", {"state": "Resumed"}, 2))
+
+    def test_invalid_writer_header_rejected_before_pause(self):
+        words = self.words()
+        words.set(12, 1)
+        for offset, value in [
+            (cp.SYNC_PROTOCOL, 0),
+            (cp.SUBMITTED, 1),
+            (cp.VERIFIED, 1),
+        ]:
+            with self.subTest(offset=offset), patch.object(cp, "api") as api:
+                previous = words.get(offset)
+                words.set(offset, value)
+                with self.assertRaisesRegex(RuntimeError, "invalid"):
+                    cp.checkpoint(
+                        self.work, words, self.state(), self.root / "G1", None
+                    )
+                api.assert_not_called()
+                self.assertNotIn("pending", self.state())
+                words.set(offset, previous)
+
+    def test_unclaimed_workspace_untouched(self):
+        words = self.words()
+        upper = self.work / cp.UPPERS[1]
+        upper.write_bytes(self.original)
+        words.table[4112] = 1
+        with (
+            patch.object(cp, "api") as api,
+            self.assertRaisesRegex(RuntimeError, "unclaimed"),
+        ):
+            cp.checkpoint(self.work, words, self.state(), self.root / "G1", None)
+        api.assert_not_called()
+        self.assertEqual(upper.read_bytes(), self.original)
+        self.assertEqual(words.table[4112], 1)
+
+    def test_swapped_claimed_workspaces(self):
+        other = self.root / "other"
+        cp.init(other, self.parent / "overlay.ext4", self.parent)
+        words = self.words()
+        words.set(12, 1)
+        with (
+            (other / "epochs").open("r+b") as file,
+            cp.mmap.mmap(file.fileno(), 0) as table,
+        ):
+            peer = cp.Words(table)
+            sock, calls = self.serve(peer, iter([204]))
+            with self.assertRaisesRegex(RuntimeError, "paused VMM"):
+                cp.checkpoint(self.work, words, self.state(), self.root / "G1", sock)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual((words.get(0), peer.get(0)), (1, 1))
+            self.assertNotIn("pending", self.state())
+
+    def test_peer_must_map_control_inode(self):
+        words = self.words()
+        sock, calls = self.serve(words, iter([]))
+        with self.assertRaisesRegex(RuntimeError, "API peer"):
+            cp.api(
+                sock, (self.work / "lower").stat(), "PATCH", "/vm", {"state": "Paused"}
+            )
+        self.assertEqual(calls, [])
+
+    def test_stale_claim_and_ack(self):
+        words = self.words()
+        words.set(cp.ACK, 1)
+        sock, _ = self.serve(words, iter([204]), acknowledge=False)
+        with self.assertRaisesRegex(RuntimeError, "paused VMM"):
+            cp.checkpoint(self.work, words, self.state(), self.root / "G1", sock)
+        self.assertEqual(words.get(0), 1)
+
+    def test_snapshot_needs_fresh_ack(self):
+        words = self.words()
+        words.set(12, 1)
+
+        def pause_only(sock, control, method, route, body):
+            if route == "/vm":
+                words.set(cp.ACK, 1)
+
+        with (
+            patch.object(cp, "api", pause_only),
+            self.assertRaisesRegex(RuntimeError, "unacknowledged"),
+        ):
+            cp.checkpoint(self.work, words, self.state(), self.root / "G1", None)
+        self.assertEqual(words.get(0), 1)
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            cp.finish(self.work, words, self.state())
+
+    def check_writeback_failure(self, writer):
+        words = self.words()
+        sock, calls = self.serve(words, iter([204, 204]), fail_write=writer)
+        target = self.root / "G1"
+        with self.assertRaisesRegex(OSError, "HTTP 500"):
+            cp.checkpoint(self.work, words, self.state(), target, sock)
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            cp.finish(self.work, words, self.state())
+        with self.assertRaisesRegex(RuntimeError, "busy"):
+            cp.checkpoint(self.work, words, self.state(), target, sock)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(words.get(0), 1)
+        self.assertEqual(self.state()["parent"], str(self.parent))
+        self.assertFalse(target.exists())
+
+    def test_vmstate_writeback_error(self):
+        self.check_writeback_failure("snapshot_path")
+
+    def test_memory_writeback_error(self):
+        self.check_writeback_failure("mem_file_path")
+
+    def pending(self, resume=True):
+        words = self.words()
+        target = self.root / "G1"
+        if resume:
+            sock, calls = self.serve(words, iter([204] * 3), verify=False)
+            cp.checkpoint(self.work, words, self.state(), target, sock)
+            self.assertEqual(calls[-1][2], {"state": "Resumed"})
+        else:
+            # sandboxd cuts the epoch itself and omits phase and resume.
+            capture = self.work / "capture-1"
+            capture.mkdir()
+            (capture / "vmstate").write_bytes(b"snapshot")
+            (capture / "memory").write_bytes(b"x" * 8192)
+            state = self.state()
+            state["pending"] = {"generation": 1, "id": "cut", "target": str(target)}
+            cp.save_state(self.work, state)
+            words.set(cp.SUBMITTED, 1)
+            words.set(0, 2)
+        self.assertEqual(words.get(cp.SYNC_REQUEST), 0)
+        return words, target
+
+    def check_wait(self, resume):
+        words, target = self.pending(resume)
+        with (self.work / "epochs").open("rb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+
+            def complete(_):
+                self.assertEqual(words.get(cp.SYNC_REQUEST), 1)
+                self.assertFalse(target.exists())
+                self.assertEqual(words.get(4), 0)
+                words.set(cp.VERIFIED, 1)
+
+            with (
+                patch.object(time, "sleep", side_effect=complete) as sleep,
+                patch.object(cp, "merge"),
+            ):
+                cp.finish(self.work, words, self.state())
+                sleep.assert_called_once()
+        self.assertEqual(self.state()["parent"], str(target))
+
+    def test_finish_waits_after_resume(self):
+        self.check_wait(True)
+
+    def test_finish_waits_while_paused(self):
+        self.check_wait(False)
+
+    def test_vmm_crash_before_sync(self):
+        words, target = self.pending()
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "VMM exited"):
+                cp.finish(self.work, words, self.state())
+        self.assertFalse(target.exists())
+        self.assertEqual((words.get(4), self.state()["generation"]), (0, 0))
+
+    def test_invalid_writer_receipt(self):
+        words, target = self.pending(False)
+        for submitted, verified in [(0, 0), (0, 1), (1, 2)]:
+            words.set(cp.SUBMITTED, submitted)
+            words.set(cp.VERIFIED, verified)
+            with self.assertRaisesRegex(RuntimeError, "writer"):
+                cp.finish(self.work, words, self.state())
+        self.assertFalse(target.exists())
+
+    def test_verified_retry_after_timeout_and_exit(self):
+        words, target = self.pending(False)
+        with (self.work / "epochs").open("rb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            with (
+                patch.object(time, "monotonic", side_effect=[0, 121]),
+                self.assertRaises(TimeoutError),
+            ):
+                cp.finish(self.work, words, self.state())
+            self.assertFalse(target.exists())
+            words.set(cp.VERIFIED, 1)
+        with patch.object(cp, "merge"):
+            cp.finish(self.work, words, self.state())
+        self.assertTrue(target.exists())
+
+    def test_writer_failure_prevents_publication_and_retry(self):
+        words, target = self.pending()
+        words.set(cp.VERIFIED, cp.SYNC_FAILED)
+        with patch.object(cp, "publish") as publish, patch.object(cp, "merge") as merge:
+            for _ in range(2):
+                with self.assertRaises(OSError) as error:
+                    cp.finish(self.work, words, self.state())
+                self.assertEqual(error.exception.errno, errno.EIO)
+            publish.assert_not_called()
+            merge.assert_not_called()
+        self.assertEqual(words.get(4), 0)
+        self.assertEqual(self.state()["parent"], str(self.parent))
+        self.assertFalse(target.exists())
+
+    def check_preparation_failure(self, fail_at, error, reject_pause=False):
+        words = self.words()
+        responses = ([500] if reject_pause else [204] if fail_at > 2 else []) + [
+            204
+        ] * 3
+        sock, calls = self.serve(words, iter(responses))
+        target = self.root / "G1"
+        sync = os.fsync
+        count = 0
+
+        def fail(fd):
+            nonlocal count
+            count += 1
+            if count >= fail_at:
+                raise OSError(error, os.strerror(error))
+            sync(fd)
+
+        with patch.object(os, "fsync", fail), self.assertRaises(OSError) as caught:
+            cp.checkpoint(self.work, words, self.state(), target, sock)
+        self.assertEqual(caught.exception.errno, error)
+        self.assertTrue(all(call[1] == "/vm" for call in calls))
+        self.assertEqual(words.get(0), 1)
+        cp.checkpoint(self.work, words, self.state(), target, sock)
+        self.assertEqual(words.get(0), 2)
+
+    def test_state_new_enospc(self):
+        self.check_preparation_failure(1, errno.ENOSPC)
+
+    def test_directory_sync_eio(self):
+        self.check_preparation_failure(2, errno.EIO)
+
+    def test_pause_rollback_enospc(self):
+        self.check_preparation_failure(3, errno.ENOSPC, reject_pause=True)
+
+    def test_snapshot_transition_directory_eio(self):
+        self.check_preparation_failure(4, errno.EIO)
+
+    def test_preserve_nonempty_orphan(self):
+        words = self.words()
+        words.set(12, 1)
+        capture = self.work / "capture-1"
+        capture.mkdir()
+        (capture / "memory").write_bytes(b"unknown")
+        with self.assertRaises(OSError):
+            cp.checkpoint(self.work, words, self.state(), self.root / "G1", None)
+        self.assertEqual((capture / "memory").read_bytes(), b"unknown")
+
+    def test_committed_cleanup_failure(self):
+        words = self.words()
+        sock, _ = self.serve(words, iter([204, 204, 204]))
+        target = self.root / "G1"
+        cp.checkpoint(self.work, words, self.state(), target, sock)
+        with (
+            patch.object(cp, "merge"),
+            patch.object(
+                cp.shutil, "rmtree", side_effect=OSError(errno.EIO, "cleanup")
+            ),
+            self.assertRaisesRegex(RuntimeError, "committed.*cleanup"),
+        ):
+            cp.finish(self.work, words, self.state())
+        self.assertEqual(self.state(), {"generation": 1, "parent": str(target)})
+        self.assertTrue((target / "manifest.json").exists())
+
+    def test_snapshot_error_keeps_pending(self):
+        words = self.words()
+        sock, _ = self.serve(words, iter([204, 500]))
+        with self.assertRaises(OSError):
+            cp.checkpoint(self.work, words, self.state(), self.root / "G1", sock)
+        self.assertIn("pending", self.state())
+        self.assertEqual(words.get(0), 1)
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            cp.finish(self.work, words, self.state())
+
+    def test_finish_after_live_failure(self):
+        words = self.words()
+        sock, _ = self.serve(words, iter([204, 204, 204]))
+        target = self.root / "G1"
+        (self.work / cp.UPPERS[0]).write_bytes(b"d" * 8192)
+        words.table[4097] = 1
+        cp.checkpoint(self.work, words, self.state(), target, sock)
+        live = self.work / cp.UPPERS[1]
+        live.write_bytes(b"z" * 8192)
+        words.set(8, 1)
+        cp.finish(self.work, words, self.state())
+        self.assertEqual((target / "vmstate").read_bytes(), b"snapshot")
+        self.assertEqual((target / "memory").read_bytes(), b"x" * 8192)
+        self.assertEqual(
+            (target / "overlay.ext4").read_bytes(),
+            self.original[:512] + b"d" * 512 + self.original[1024:],
+        )
+        self.assertEqual(live.read_bytes(), b"z" * 8192)
+        self.assertEqual([words.get(i) for i in (0, 4, 8)], [2, 0, 1])
+        self.assertEqual(self.state(), {"generation": 1, "parent": str(target)})
+        with self.assertRaisesRegex(RuntimeError, "busy or invalid"):
+            cp.checkpoint(self.work, words, self.state(), self.root / "G2", sock)
+
+    def test_finish_after_merge_preserves_live_failure(self):
+        words = self.words()
+        sock, _ = self.serve(words, iter([204, 204, 204]))
+        target = self.root / "G1"
+        cp.checkpoint(self.work, words, self.state(), target, sock)
+        # No sectors changed, so the existing blank merged view is complete.
+        words.set(4, 1)
+        words.set(8, 1)
+        cp.finish(self.work, words, self.state())
+        self.assertEqual((target / "overlay.ext4").read_bytes(), self.original)
+        self.assertEqual([words.get(i) for i in (0, 4, 8)], [2, 1, 1])
+        with self.assertRaisesRegex(RuntimeError, "busy or invalid"):
+            cp.checkpoint(self.work, words, self.state(), self.root / "G2", sock)
+
+    def test_finish_without_pending_capture(self):
+        with self.assertRaisesRegex(RuntimeError, "no pending capture"):
+            cp.finish(self.work, self.words(), self.state())
+
+    def test_unreadable_manifest(self):
+        target = self.root / "G1"
+        target.mkdir()
+        for content in (None, b"{"):
+            if content:
+                (target / "manifest.json").write_bytes(content)
+            with self.assertRaisesRegex(
+                RuntimeError, "cannot validate published manifest"
+            ):
+                cp.publish(
+                    self.parent, self.work / cp.UPPERS[0], self.parent, target, [], {}
+                )
+
+    def test_merge_unaligned_edges_and_reflink_interior(self):
+        parent, output = (self.work / name for name in cp.MERGED)
+        delta = self.work / cp.UPPERS[0]
+        align = os.statvfs(self.work).f_frsize
+        size = 4 * align
+        parent.write_bytes(b"p" * size)
+        delta.write_bytes(b"d" * size)
+        with parent.open("rb") as src, output.open("r+b") as dst:
+            try:
+                fcntl.ioctl(dst.fileno(), cp.FICLONE, src.fileno())
+            except OSError as e:
+                if e.errno == errno.EOPNOTSUPP:
+                    self.skipTest("FICLONE unsupported on test filesystem")
+                raise
+        length = size - 2 * cp.SECTOR
+        cp.merge(parent, delta, output, [(cp.SECTOR, length)])
+        edge = b"p" * cp.SECTOR
+        self.assertEqual(output.read_bytes(), edge + b"d" * length + edge)
+        self.assertEqual(parent.read_bytes(), b"p" * size)
+        self.assertEqual(delta.read_bytes(), b"d" * size)

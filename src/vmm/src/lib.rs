@@ -305,6 +305,7 @@ pub struct Vmm {
     pub machine_config: MachineConfig,
     boot_source_config: BootSourceConfig,
     shutdown_exit_code: Option<FcExitCode>,
+    writer_sync: Option<devices::virtio::block::virtio::writer_sync::WriterSync>,
 
     /// VM object.
     pub vm: Vm,
@@ -488,6 +489,9 @@ impl Vmm {
             .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
         kvm_vm.pause_vcpus()?;
         self.instance_info.state = VmState::Paused;
+        if std::env::var_os("FC_SEALED_BLOCK_PATH").is_some() {
+            self.device_manager.acknowledge_sealed();
+        }
         Ok(())
     }
 
@@ -515,6 +519,13 @@ impl Vmm {
         // state before we save device state, that interrupt will never be delivered to the guest
         // upon resuming from the snapshot.
         let device_states = self.device_manager.save();
+        if std::env::var_os("FC_SEALED_BLOCK_PATH").is_some()
+            && !self.device_manager.acknowledge_sealed()
+        {
+            return Err(MicrovmStateError::NotAllowed(
+                "sealed drive missing or failed".into(),
+            ));
+        }
         let kvm_vm = self
             .vm
             .as_kvm()

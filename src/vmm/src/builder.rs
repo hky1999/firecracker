@@ -30,6 +30,7 @@ use crate::device_manager::{
 };
 use crate::devices::virtio::balloon::Balloon;
 use crate::devices::virtio::block::device::Block;
+use crate::devices::virtio::block::virtio::writer_sync::WriterSync;
 use crate::devices::virtio::device::VirtioDevice;
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB, VirtioMem};
 use crate::devices::virtio::net::Net;
@@ -136,6 +137,45 @@ impl std::convert::From<linux_loader::cmdline::Error> for StartMicrovmError {
     }
 }
 
+// Check the final device list, including any replacements made during preboot.
+fn prepare_sealed_drive(
+    resources: &VmResources,
+    filters: &BpfThreadMap,
+) -> Result<Option<WriterSync>, StartMicrovmError> {
+    if std::env::var_os("FC_SEALED_BLOCK_PATH").is_some() {
+        let mut sealed = resources.block.devices.iter().filter_map(|device| {
+            let block = device.lock().expect("Poisoned lock");
+            let Block::Virtio(block) = &*block else {
+                return None;
+            };
+            let engine = &block.disk.file_engine;
+            Some((engine.sealed_files()?.clone(), engine.sealed_epochs()?))
+        });
+        let (Some((files, epochs)), None) = (sealed.next(), sealed.next()) else {
+            return Err(StartMicrovmError::OpenBlockDevice(io::Error::other(
+                "FC_SEALED_BLOCK_PATH must match exactly one writable Async drive",
+            )));
+        };
+        for device in &resources.block.devices {
+            if let Block::Virtio(block) = &mut *device.lock().expect("Poisoned lock")
+                && block.disk.file_engine.sealed_files().is_none()
+            {
+                block
+                    .disk
+                    .reserve(&files)
+                    .map_err(|e| StartMicrovmError::OpenBlockDevice(io::Error::other(e)))?;
+            }
+        }
+        let filter = filters
+            .get("vmm")
+            .ok_or_else(|| StartMicrovmError::MissingSeccompFilters("vmm".into()))?;
+        return WriterSync::start(epochs, filter.clone())
+            .map(Some)
+            .map_err(StartMicrovmError::OpenBlockDevice);
+    }
+    Ok(None)
+}
+
 /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
 ///
 /// The built microVM and all the created vCPUs start off in the paused state.
@@ -150,6 +190,7 @@ pub fn build_microvm_for_boot(
     // Timestamp for measuring microVM boot duration.
     let request_ts = TimestampUs::default();
 
+    let writer_sync = prepare_sealed_drive(vm_resources, seccomp_filters)?;
     let boot_config = vm_resources
         .boot_source
         .builder
@@ -336,6 +377,7 @@ pub fn build_microvm_for_boot(
         machine_config: vm_resources.machine_config.clone(),
         boot_source_config: vm_resources.boot_source.config.clone(),
         shutdown_exit_code: None,
+        writer_sync,
         vm,
         device_manager,
     };
@@ -520,12 +562,14 @@ pub fn build_microvm_from_snapshot(
     #[allow(unused_mut)]
     let mut device_manager =
         DeviceManager::restore(device_ctor_args, &microvm_state.device_states)?;
+    let writer_sync = prepare_sealed_drive(vm_resources, seccomp_filters)?;
 
     let vmm = Vmm {
         instance_info: instance_info.clone(),
         machine_config: vm_resources.machine_config.clone(),
         boot_source_config: vm_resources.boot_source.config.clone(),
         shutdown_exit_code: None,
+        writer_sync,
         vm,
         device_manager,
     };
@@ -896,6 +940,7 @@ pub(crate) mod tests {
             machine_config: MachineConfig::default(),
             boot_source_config: BootSourceConfig::default(),
             shutdown_exit_code: None,
+            writer_sync: None,
             vm: Vm::Kvm(Arc::new(vm)),
             device_manager: default_device_manager(),
         }
@@ -914,6 +959,7 @@ pub(crate) mod tests {
             machine_config: MachineConfig::default(),
             boot_source_config: BootSourceConfig::default(),
             shutdown_exit_code: None,
+            writer_sync: None,
             vm: Vm::Kvm(vm),
             device_manager,
         }

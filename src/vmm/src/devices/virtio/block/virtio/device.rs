@@ -14,7 +14,7 @@ use std::os::fd::AsRawFd;
 use std::os::linux::fs::MetadataExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use block_io::FileEngine;
@@ -61,9 +61,18 @@ pub enum FileEngineType {
     AsyncDirect,
 }
 
+pub(crate) type SealedFiles = std::collections::HashSet<(u64, u64)>;
+
+#[derive(Debug)]
+pub(crate) enum DiskOrigin {
+    Boot,
+    Hotplug(SealedFiles),
+}
+
 /// Helper object for setting up all `Block` fields derived from its backing file.
 #[derive(Debug)]
 pub struct DiskProperties {
+    reserved: SealedFiles,
     pub file_path: String,
     pub file_engine: FileEngine,
     pub engine_type: FileEngineType,
@@ -114,25 +123,88 @@ impl DiskProperties {
         Ok(disk_size)
     }
 
+    // Compare against the open fd so relative paths and symlinks work on restore.
+    fn matches_sealed_path(disk: &File, path: &Path) -> Result<bool, VirtioBlockError> {
+        let target = path.metadata().map_err(|e| {
+            VirtioBlockError::BackingFile(e, format!("FC_SEALED_BLOCK_PATH={}", path.display()))
+        })?;
+        let actual = disk.metadata().map_err(VirtioBlockError::GetFileMetadata)?;
+        Ok((target.st_dev(), target.st_ino()) == (actual.st_dev(), actual.st_ino()))
+    }
+
     /// Create a new file for the block device using a FileEngine
     pub fn new(
         disk_image_path: String,
         is_disk_read_only: bool,
         file_engine_type: FileEngineType,
     ) -> Result<Self, VirtioBlockError> {
+        Self::open(
+            disk_image_path,
+            is_disk_read_only,
+            file_engine_type,
+            DiskOrigin::Boot,
+        )
+    }
+
+    fn open(
+        disk_image_path: String,
+        is_disk_read_only: bool,
+        file_engine_type: FileEngineType,
+        origin: DiskOrigin,
+    ) -> Result<Self, VirtioBlockError> {
         let mut disk_image =
             Self::open_file(&disk_image_path, is_disk_read_only, file_engine_type)?;
+        let boot = matches!(origin, DiskOrigin::Boot);
+        let reserved = match origin {
+            DiskOrigin::Boot => SealedFiles::new(),
+            DiskOrigin::Hotplug(files) => {
+                Self::check_reserved(&disk_image, &files)?;
+                files
+            }
+        };
         let disk_size = Self::file_size(&disk_image_path, &mut disk_image)?;
         let image_id = Self::build_disk_image_id(&disk_image);
 
+        let engine = if boot
+            && let Some(path) = std::env::var_os("FC_SEALED_BLOCK_PATH")
+            && Self::matches_sealed_path(&disk_image, Path::new(&path))?
+        {
+            if is_disk_read_only || file_engine_type != FileEngineType::Async {
+                return Err(VirtioBlockError::Config);
+            }
+            let dir = Path::new(&disk_image_path)
+                .parent()
+                .unwrap_or_else(|| Path::new("."));
+            FileEngine::checkpoint_disk(disk_image, dir)
+        } else {
+            FileEngine::from_file(disk_image, file_engine_type)
+        }
+        .map_err(VirtioBlockError::FileEngine)?;
         Ok(Self {
+            reserved,
             file_path: disk_image_path,
             engine_type: file_engine_type,
-            file_engine: FileEngine::from_file(disk_image, file_engine_type)
-                .map_err(VirtioBlockError::FileEngine)?,
+            file_engine: engine,
             nsectors: disk_size >> SECTOR_SHIFT,
             image_id,
         })
+    }
+
+    fn check_reserved(file: &File, files: &SealedFiles) -> Result<(), VirtioBlockError> {
+        if !files.is_empty() {
+            let m = file.metadata().map_err(VirtioBlockError::GetFileMetadata)?;
+            if files.contains(&(m.st_dev(), m.st_ino())) {
+                return Err(VirtioBlockError::ReservedBackingFile);
+            }
+        }
+        Ok(())
+    }
+
+    // Install the same fd identities on every other boot/restore drive.
+    pub(crate) fn reserve(&mut self, files: &SealedFiles) -> Result<(), VirtioBlockError> {
+        Self::check_reserved(self.file_engine.file(), files)?;
+        self.reserved.clone_from(files);
+        Ok(())
     }
 
     /// Update the path to the file backing the block device
@@ -143,6 +215,7 @@ impl DiskProperties {
     ) -> Result<(), VirtioBlockError> {
         let mut disk_image =
             Self::open_file(&disk_image_path, is_disk_read_only, self.engine_type)?;
+        Self::check_reserved(&disk_image, &self.reserved)?;
         let disk_size = Self::file_size(&disk_image_path, &mut disk_image)?;
 
         let image_id = Self::build_disk_image_id(&disk_image);
@@ -447,6 +520,13 @@ impl VirtioBlock {
     ///
     /// The given file must be seekable and sizable.
     pub fn new(config: VirtioBlockConfig) -> Result<VirtioBlock, VirtioBlockError> {
+        Self::with_origin(config, DiskOrigin::Boot)
+    }
+
+    pub(crate) fn with_origin(
+        config: VirtioBlockConfig,
+        origin: DiskOrigin,
+    ) -> Result<Self, VirtioBlockError> {
         if config.discard && config.is_read_only {
             return Err(VirtioBlockError::DiscardReadOnlyUnsupported);
         }
@@ -455,10 +535,11 @@ impl VirtioBlock {
             return Err(VirtioBlockError::DiscardAsyncUnsupported);
         }
 
-        let disk_properties = DiskProperties::new(
+        let disk_properties = DiskProperties::open(
             config.path_on_host,
             config.is_read_only,
             config.file_engine_type,
+            origin,
         )?;
 
         let rate_limiter = config
@@ -594,6 +675,12 @@ impl VirtioBlock {
             self.metrics.remaining_reqs_count.add(queue.len().into());
             let processing_result =
                 match Request::parse(&head, &active_state.mem, self.disk.nsectors) {
+                    Ok(request)
+                        if matches!(&self.disk.file_engine, FileEngine::Async(engine)
+                        if engine.wait_for_completion(request.r#type)) =>
+                    {
+                        ProcessingResult::Throttled
+                    }
                     Ok(request) => {
                         if request.rate_limit(&mut self.rate_limiter) {
                             // Stop processing the queue and return this descriptor chain to the
@@ -696,6 +783,7 @@ impl VirtioBlock {
                     queue
                         .add_used(finished.desc_idx, finished.num_bytes_to_mem)
                         .unwrap_or_else(|err| {
+                            engine.fail_sealed();
                             error!(
                                 "Failed to add available descriptor head {}: {}",
                                 finished.desc_idx, err
@@ -767,6 +855,11 @@ impl VirtioBlock {
     /// Prepare device for being snapshotted.
     pub fn prepare_save(&mut self) {
         if !self.is_activated() {
+            // Reset on the vCPU drains requests but cannot fsync. Check the
+            // original writer on the VMM thread even without an active queue.
+            if self.disk.file_engine.sealed_files().is_some() {
+                self.drain_and_flush(true);
+            }
             return;
         }
 
@@ -865,7 +958,23 @@ impl VirtioDevice for VirtioBlock {
     }
 
     fn _reset(&mut self) -> bool {
-        if let Err(err) = self.disk.file_engine.drain(true) {
+        // A reset discards guest completions, but reads into RAM still
+        // need dirty accounting before the next differential snapshot.
+        let reset = if self.disk.file_engine.sealed_files().is_some()
+            && let FileEngine::Async(engine) = &mut self.disk.file_engine
+            && let Some(active) = self.device_state.active_state()
+        {
+            engine
+                .drain(false)
+                .and_then(|()| {
+                    while engine.pop(&active.mem)?.is_some() {}
+                    Ok(())
+                })
+                .map_err(block_io::BlockIoError::Async)
+        } else {
+            self.disk.file_engine.drain(true)
+        };
+        if let Err(err) = reset {
             error!("Failed to reset block IO engine: {:?}", err);
             return false;
         }
@@ -991,6 +1100,21 @@ mod tests {
             socket: Some("sock".to_string()),
         };
         VirtioBlockConfig::try_from(&block_config).unwrap_err();
+    }
+
+    #[test]
+    fn sealed_path_matches_open_inode_and_rejects_missing_target() {
+        let disk = TempFile::new().unwrap();
+        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let alias = dir.as_path().join("overlay.ext4");
+        assert!(matches!(
+            DiskProperties::matches_sealed_path(disk.as_file(), &alias),
+            Err(VirtioBlockError::BackingFile(_, _))
+        ));
+        std::os::unix::fs::symlink(disk.as_path(), &alias).unwrap();
+        assert!(DiskProperties::matches_sealed_path(disk.as_file(), &alias).unwrap());
+        let other = TempFile::new().unwrap();
+        assert!(!DiskProperties::matches_sealed_path(other.as_file(), &alias).unwrap());
     }
 
     #[test]

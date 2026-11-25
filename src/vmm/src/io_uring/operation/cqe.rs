@@ -46,6 +46,11 @@ impl<T: Debug> Cqe<T> {
         }
     }
 
+    /// Borrow the operation's user data.
+    pub fn data(&self) -> &T {
+        &self.user_data
+    }
+
     /// Consume the object and return the user_data.
     pub fn user_data(self) -> T {
         self.user_data

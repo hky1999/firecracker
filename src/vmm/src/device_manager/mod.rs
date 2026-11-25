@@ -39,6 +39,8 @@ use crate::devices::virtio::ActivateError;
 use crate::devices::virtio::balloon::BalloonError;
 use crate::devices::virtio::block::BlockError;
 use crate::devices::virtio::block::device::Block;
+use crate::devices::virtio::block::virtio::VirtioBlock;
+use crate::devices::virtio::block::virtio::device::{DiskOrigin, SealedFiles};
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceType};
 use crate::devices::virtio::mem::persist::VirtioMemPersistError;
 use crate::devices::virtio::net::Net;
@@ -458,6 +460,28 @@ impl DeviceManager {
         }
     }
 
+    fn for_each_sealed(&self, mut visit: impl FnMut(&VirtioBlock, &SealedFiles)) {
+        self.for_each_virtio_device(|_, device| {
+            if let Some(Block::Virtio(block)) = device.as_any().downcast_ref::<Block>()
+                && let Some(files) = block.disk.file_engine.sealed_files()
+            {
+                visit(block, files);
+            }
+        });
+    }
+
+    // Check the actual transport inventory after pause and again after
+    // prepare_save has drained, synced and delivered guest completions.
+    pub(crate) fn acknowledge_sealed(&self) -> bool {
+        let mut count = 0;
+        let mut healthy = true;
+        self.for_each_sealed(|block, _| {
+            count += 1;
+            healthy &= block.disk.file_engine.acknowledge_sealed();
+        });
+        healthy && count == 1
+    }
+
     /// Attaches a device after VM start
     pub fn hotplug_device(
         &mut self,
@@ -479,7 +503,7 @@ impl DeviceManager {
         }
 
         let device = match config {
-            HotplugDeviceConfig::Block(cfg) => Self::hotplug_make_block(cfg)?,
+            HotplugDeviceConfig::Block(cfg) => self.hotplug_make_block(cfg)?,
             HotplugDeviceConfig::Pmem(cfg) => Self::hotplug_make_pmem(vm.clone(), cfg)?,
             HotplugDeviceConfig::Net(cfg) => self.hotplug_make_net(cfg)?,
         };
@@ -493,13 +517,17 @@ impl DeviceManager {
     }
 
     fn hotplug_make_block(
+        &self,
         config: BlockDeviceConfig,
     ) -> Result<Arc<Mutex<dyn VirtioDevice>>, VmmActionError> {
         if config.is_root_device {
             return Err(DriveError::RootBlockDeviceAlreadyAdded.into());
         }
 
-        let block = Block::new(config).map_err(DriveError::CreateBlockDevice)?;
+        let mut reserved = SealedFiles::new();
+        self.for_each_sealed(|_, files| reserved.extend(files));
+        let block = Block::with_origin(config, DiskOrigin::Hotplug(reserved))
+            .map_err(DriveError::CreateBlockDevice)?;
         Ok(Arc::new(Mutex::new(block)))
     }
 
@@ -550,8 +578,16 @@ impl DeviceManager {
                     .get_device(device_id.0, &device_id.1)
                     .ok_or(VmmActionError::DeviceNotFound)?;
 
-                if Self::is_root_device(&*virtio_device.lock().expect("Poisoned lock")) {
-                    return Err(VmmActionError::CannotUnplugRootDevice);
+                {
+                    let device = virtio_device.lock().expect("Poisoned lock");
+                    if Self::is_root_device(&*device) {
+                        return Err(VmmActionError::CannotUnplugRootDevice);
+                    }
+                    if let Some(Block::Virtio(block)) = device.as_any().downcast_ref::<Block>()
+                        && block.disk.file_engine.sealed_files().is_some()
+                    {
+                        return Err(VmmActionError::CannotUnplugSealedDevice);
+                    }
                 }
 
                 pci_devices
@@ -1157,6 +1193,112 @@ pub(crate) mod tests {
                 .virtio_devices
                 .contains_key(&device_id)
         );
+    }
+
+    #[test]
+    fn sealed_runtime_ownership() {
+        use crate::devices::virtio::block::virtio::{VirtioBlockError, test_utils::sealed_block};
+        use crate::rate_limiter::BucketUpdate;
+        let mut vmm = default_vmm_with_pci();
+        let mut events = EventManager::new().unwrap();
+        let (root, block) = sealed_block(false);
+        let mut config: BlockDeviceConfig = block.config().into();
+        config.drive_id = "second".into();
+        assert!(!vmm.device_manager.acknowledge_sealed());
+        vmm.device_manager
+            .attach_boot_virtio_device(
+                &vmm.vm,
+                block.id.clone(),
+                Arc::new(Mutex::new(Block::Virtio(block))),
+                &mut default_kernel_cmdline(),
+                &mut events,
+                false,
+            )
+            .unwrap();
+        let id = (VirtioDeviceType::Block, "test".to_owned());
+        assert!(matches!(
+            vmm.hot_unplug_device(id, &mut events),
+            Err(VmmActionError::CannotUnplugSealedDevice)
+        ));
+        let live = root.as_path().join("live");
+        let alias = root.as_path().join("alias");
+        std::fs::hard_link(&live, &alias).unwrap();
+        for path in [live, alias.clone(), root.as_path().join("epochs")] {
+            config.path_on_host = Some(path.to_str().unwrap().into());
+            assert!(matches!(
+                vmm.hotplug_device(HotplugDeviceConfig::Block(config.clone()), &mut events),
+                Err(VmmActionError::DriveConfig(DriveError::CreateBlockDevice(
+                    BlockError::VirtioBackend(VirtioBlockError::ReservedBackingFile)
+                )))
+            ));
+        }
+        let other = TempFile::new().unwrap();
+        config.path_on_host = Some(other.as_path().to_str().unwrap().into());
+        vmm.hotplug_device(HotplugDeviceConfig::Block(config), &mut events)
+            .unwrap();
+        for name in [
+            "alias", "lower", "epochs", "upper.2", "upper.3", "merged.0", "merged.1",
+        ] {
+            vmm.update_block_device_path(
+                "second",
+                root.as_path().join(name).to_str().unwrap().into(),
+            )
+            .unwrap_err();
+        }
+        vmm.update_block_device_path("second", other.as_path().to_str().unwrap().into())
+            .unwrap();
+        vmm.update_block_rate_limiter("test", BucketUpdate::None, BucketUpdate::None)
+            .unwrap();
+        vmm.device_manager.save();
+        assert!(vmm.device_manager.acknowledge_sealed());
+    }
+
+    #[test]
+    fn sealed_reset_sync_failure_on_both_transports() {
+        use crate::devices::virtio::block::virtio::{PendingRequest, test_utils::sealed_block};
+        use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
+        use crate::vstate::memory::GuestAddress;
+
+        for mut vmm in [default_vmm(), default_vmm_with_pci()] {
+            let mut events = EventManager::new().unwrap();
+            let (root, block) = sealed_block(true);
+            let device = Arc::new(Mutex::new(Block::Virtio(block)));
+            vmm.device_manager
+                .attach_boot_virtio_device(
+                    &vmm.vm,
+                    "test".into(),
+                    device.clone(),
+                    &mut default_kernel_cmdline(),
+                    &mut events,
+                    false,
+                )
+                .unwrap();
+            let mem = default_mem();
+            {
+                let mut device = device.lock().unwrap();
+                device.queues_mut()[0] = VirtQueue::new(GuestAddress(0), &mem, 16).create_queue();
+                device.activate(mem.clone(), default_interrupt()).unwrap();
+                let Block::Virtio(block) = &mut *device else {
+                    unreachable!()
+                };
+                block
+                    .disk
+                    .file_engine
+                    .write(0, &mem, GuestAddress(4096), 512, PendingRequest::default())
+                    .unwrap();
+                assert!(device.reset());
+                assert!(!device.is_activated());
+            }
+            let epochs = root.as_path().join("epochs");
+            let before = std::fs::read(&epochs).unwrap();
+            assert_eq!(before[4096], 1);
+            assert_eq!(&before[8..12], &0u32.to_ne_bytes());
+            vmm.device_manager.save();
+            assert!(!vmm.device_manager.acknowledge_sealed());
+            let after = std::fs::read(&epochs).unwrap();
+            assert_eq!(&after[8..12], &1u32.to_ne_bytes());
+            assert_eq!(&after[..4], &1u32.to_ne_bytes());
+        }
     }
 
     #[test]

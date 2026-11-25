@@ -5,6 +5,9 @@ pub mod async_io;
 pub mod direct_io;
 #[cfg(test)]
 mod direct_io_tests;
+mod layers;
+#[cfg(test)]
+pub(crate) use layers::tests::sealed_block;
 pub mod sync_io;
 
 use vm_memory::GuestMemoryBackend;
@@ -75,6 +78,32 @@ impl FileEngine {
             )),
             FileEngineType::Sync => Ok(FileEngine::Sync(SyncFileEngine::from_file(file))),
         }
+    }
+
+    pub(super) fn checkpoint_disk(file: File, dir: &std::path::Path) -> Result<Self, BlockIoError> {
+        let layers = layers::Layers::open(&file, dir)
+            .map_err(|e| BlockIoError::Async(AsyncIoError::IO(e)))?;
+        AsyncFileEngine::with_layers(file, Some(layers))
+            .map(Self::Async)
+            .map_err(BlockIoError::Async)
+    }
+
+    pub(crate) fn sealed_files(&self) -> Option<&super::device::SealedFiles> {
+        match self {
+            Self::Async(engine) => engine.layers.as_ref().map(|layers| &layers.inodes),
+            Self::Sync(_) => None,
+        }
+    }
+
+    pub(crate) fn sealed_epochs(&self) -> Option<std::sync::Arc<super::writer_sync::Epochs>> {
+        match self {
+            Self::Async(engine) => engine.layers.as_ref().map(|layers| layers.shared.clone()),
+            Self::Sync(_) => None,
+        }
+    }
+
+    pub(crate) fn acknowledge_sealed(&self) -> bool {
+        matches!(self, Self::Async(engine) if engine.layers.as_ref().is_some_and(layers::Layers::acknowledge))
     }
 
     pub fn update_file_path(&mut self, file: File) -> Result<(), BlockIoError> {
@@ -303,9 +332,13 @@ pub mod tests {
     }
 
     fn create_mem() -> GuestMemoryMmap {
+        create_mem_with_size(MEM_LEN)
+    }
+
+    pub(super) fn create_mem_with_size(len: usize) -> GuestMemoryMmap {
         GuestMemoryMmap::from_regions(
             memory::anonymous(
-                [(GuestAddress(0), MEM_LEN)].into_iter(),
+                [(GuestAddress(0), len)].into_iter(),
                 true,
                 HugePageConfig::None,
             )

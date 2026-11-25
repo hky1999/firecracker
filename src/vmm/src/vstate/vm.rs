@@ -613,7 +613,7 @@ impl KvmVm {
         defer_sync: bool,
         external_dirty_ranges: &[MemoryRange],
         include_kvm_dirty: bool,
-    ) -> Result<(), CreateSnapshotError> {
+    ) -> Result<File, CreateSnapshotError> {
         use self::CreateSnapshotError::*;
 
         // Need to check this here, as we create the file in the line below
@@ -725,13 +725,11 @@ impl KvmVm {
 
         file.flush()
             .map_err(|err| MemoryBackingFile("flush", err))?;
-        if defer_sync {
-            // Durability is delegated to the caller (e.g. an orchestrator
-            // that fsyncs the file before committing a manifest).
-            return Ok(());
+        if !defer_sync {
+            file.sync_all()
+                .map_err(|err| MemoryBackingFile("sync_all", err))?;
         }
-        file.sync_all()
-            .map_err(|err| MemoryBackingFile("sync_all", err))
+        Ok(file)
     }
 
     /// Writes the ledger-selected pages of guest memory into the existing

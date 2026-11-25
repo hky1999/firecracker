@@ -9,7 +9,7 @@ use vmm_sys_util::eventfd::EventFd;
 use super::BlockError;
 use super::persist::{BlockConstructorArgs, BlockState};
 use super::vhost_user::device::{VhostUserBlock, VhostUserBlockConfig};
-use super::virtio::device::{VirtioBlock, VirtioBlockConfig};
+use super::virtio::device::{DiskOrigin, VirtioBlock, VirtioBlockConfig};
 use crate::devices::virtio::ActivateError;
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::queue::{InvalidAvailIdx, Queue};
@@ -30,9 +30,16 @@ pub enum Block {
 
 impl Block {
     pub fn new(config: BlockDeviceConfig) -> Result<Block, BlockError> {
+        Self::with_origin(config, DiskOrigin::Boot)
+    }
+
+    pub(crate) fn with_origin(
+        config: BlockDeviceConfig,
+        origin: DiskOrigin,
+    ) -> Result<Block, BlockError> {
         if let Ok(config) = VirtioBlockConfig::try_from(&config) {
             Ok(Self::Virtio(
-                VirtioBlock::new(config).map_err(BlockError::VirtioBackend)?,
+                VirtioBlock::with_origin(config, origin).map_err(BlockError::VirtioBackend)?,
             ))
         } else if let Ok(config) = VhostUserBlockConfig::try_from(&config) {
             Ok(Self::VhostUser(

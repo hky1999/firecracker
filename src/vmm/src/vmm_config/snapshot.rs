@@ -72,9 +72,9 @@ pub struct CreateSnapshotParams {
     /// contract that a create request always writes the memory file.
     #[serde(default)]
     pub state_only: bool,
-    /// When true, skip the fsync (`sync_all`) of the state and memory files;
-    /// the caller takes over durability (e.g. an orchestrator that fsyncs the
-    /// files before committing a manifest). The default (false) preserves the
+    /// When true, defer sync of state and memory to the caller. For sealed
+    /// drives the caller must run the matching checkpoint helper's finish
+    /// step to sync the original writers. The default (false) preserves the
     /// upstream contract that a successful create request left the files
     /// durably written.
     #[serde(default)]
@@ -90,8 +90,8 @@ pub struct CreateSnapshotParams {
 
 impl CreateSnapshotParams {
     /// Honor upstream sync control and the legacy AKernel opt-out.
-    /// Either explicit opt-out delegates state, memory and filesystem-sidecar
-    /// durability to the caller. Block device flushes remain mandatory.
+    /// Either opt-out defers state and memory. Sealed snapshots keep the
+    /// filesystem sidecar synchronous. Block flushes remain mandatory.
     pub fn defer_snapshot_sync(&self) -> bool {
         self.deferred_sync || !self.sync_snapshot_files
     }

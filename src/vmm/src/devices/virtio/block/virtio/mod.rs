@@ -10,6 +10,7 @@ pub mod metrics;
 pub mod persist;
 pub mod request;
 pub mod test_utils;
+pub(crate) mod writer_sync;
 
 use vm_memory::GuestMemoryError;
 
@@ -38,6 +39,8 @@ pub const IO_URING_NUM_ENTRIES: u16 = 128;
 /// Errors the block device can trigger.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum VirtioBlockError {
+    /// Backing file is reserved by the sealed checkpoint drive.
+    ReservedBackingFile,
     /// Cannot create config
     Config,
     /// Guest gave us too few descriptors in a descriptor chain.

@@ -216,18 +216,42 @@ impl<T: Debug> IoUring<T> {
             .map_err(IoUringError::CQueue)
     }
 
+    #[cfg(test)]
+    pub(crate) fn script_submissions(
+        &mut self,
+        steps: impl IntoIterator<Item = std::io::Result<(u32, u32)>>,
+    ) {
+        self.squeue.steps.extend(steps);
+    }
+
     fn do_submit(&mut self, min_complete: u32) -> Result<u32, IoUringError> {
-        self.squeue
-            .submit(min_complete)
-            .map_err(IoUringError::SQueue)
+        loop {
+            match self.squeue.submit(min_complete) {
+                Err(SQueueError::Submit(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                result => return result.map_err(IoUringError::SQueue),
+            }
+        }
     }
 
     /// Submit all operations but don't wait for any completions.
     pub fn submit(&mut self) -> Result<u32, IoUringError> {
-        self.do_submit(0)
+        let mut submitted = 0;
+        while self.squeue.to_submit() != 0 {
+            let n = self.do_submit(0)?;
+            if n == 0 {
+                return Err(IoUringError::SQueue(SQueueError::Submit(IOError::other(
+                    "io_uring made no submission progress",
+                ))));
+            }
+            submitted += n;
+        }
+        Ok(submitted)
     }
 
-    /// Submit all operations and wait for their completion.
+    /// Request a wait for all tracked operations. A short or interrupted
+    /// wait can still return success. Only popped CQEs prove completion.
     pub fn submit_and_wait_all(&mut self) -> Result<u32, IoUringError> {
         self.do_submit(self.num_ops)
     }

@@ -234,8 +234,16 @@ pub fn create_snapshot(
         _ => {}
     }
 
+    let defer_sync = params.defer_snapshot_sync();
+    let generation = vmm
+        .writer_sync
+        .as_ref()
+        .map(|worker| worker.generation(defer_sync))
+        .transpose()
+        .map_err(CreateSnapshotError::InvalidParams)?;
     if let Some(path) = params.fs_state_path.as_deref() {
-        vmm.prepare_virtio_fs_snapshot(path, params.defer_snapshot_sync())?;
+        // The sealed worker only owns the state and memory files.
+        vmm.prepare_virtio_fs_snapshot(path, defer_sync && generation.is_none())?;
     }
     let virtio_fs_dirty_ranges = vmm.virtio_fs_dirty_ranges();
 
@@ -244,36 +252,29 @@ pub fn create_snapshot(
             .save_state(vm_info)
             .map_err(CreateSnapshotError::MicrovmState)?;
 
-        snapshot_state_to_file(
-            &microvm_state,
-            &params.snapshot_path,
-            params.defer_snapshot_sync(),
-        )?;
+        let state = snapshot_state_to_file(&microvm_state, &params.snapshot_path, defer_sync)?;
 
-        let kvm_vm = if let Some(mem_file_path) = mem_file_path {
+        let memory = if let Some(mem_file_path) = mem_file_path {
             let kvm_vm = vmm.vm.as_kvm().ok_or_else(|| {
                 CreateSnapshotError::MicrovmState(MicrovmStateError::NotAllowed(
                     "snapshot requires KVM".into(),
                 ))
             })?;
-            kvm_vm.snapshot_memory_to_file(
+            let file = kvm_vm.snapshot_memory_to_file(
                 mem_file_path,
                 params.snapshot_type,
-                params.defer_snapshot_sync(),
+                defer_sync,
                 &virtio_fs_dirty_ranges,
                 has_virtio_fs,
             )?;
-            Some(kvm_vm)
+            // Queue memory is modified outside the normal dirty accounting.
+            vmm.device_manager
+                .mark_virtio_queue_memory_dirty(kvm_vm.guest_memory());
+            Some(file)
         } else {
             None
         };
-
-        // Queue memory is modified outside the normal dirty accounting.
-        if let Some(kvm_vm) = kvm_vm {
-            vmm.device_manager
-                .mark_virtio_queue_memory_dirty(kvm_vm.guest_memory());
-        }
-        Ok(())
+        Ok((state, memory))
     })();
 
     let finish_result = if has_virtio_fs {
@@ -285,7 +286,15 @@ pub fn create_snapshot(
 
     match (snapshot_result, finish_result) {
         (Err(snapshot_error), _) => Err(snapshot_error),
-        (Ok(()), finish) => finish,
+        (Ok((state, memory)), finish) => {
+            finish?;
+            if let (Some(worker), Some(g)) = (&vmm.writer_sync, generation) {
+                worker
+                    .submit(g, state, memory, defer_sync)
+                    .map_err(CreateSnapshotError::InvalidParams)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -293,7 +302,7 @@ fn snapshot_state_to_file(
     microvm_state: &MicrovmState,
     snapshot_path: &Path,
     defer_sync: bool,
-) -> Result<(), CreateSnapshotError> {
+) -> Result<File, CreateSnapshotError> {
     use self::CreateSnapshotError::*;
     let mut snapshot_file = OpenOptions::new()
         .create(true)
@@ -307,14 +316,12 @@ fn snapshot_state_to_file(
     snapshot_file
         .flush()
         .map_err(|err| SnapshotBackingFile("flush", err))?;
-    if defer_sync {
-        // Durability is delegated to the caller (e.g. an orchestrator that
-        // fsyncs the file before committing a manifest).
-        return Ok(());
+    if !defer_sync {
+        snapshot_file
+            .sync_all()
+            .map_err(|err| SnapshotBackingFile("sync_all", err))?;
     }
-    snapshot_file
-        .sync_all()
-        .map_err(|err| SnapshotBackingFile("sync_all", err))
+    Ok(snapshot_file)
 }
 
 /// Validates that snapshot CPU vendor matches the host CPU vendor.

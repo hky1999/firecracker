@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Reference single-writer coordinator for FC_SEALED_BLOCK_PATH on Linux."""
+
+import argparse
+import concurrent.futures
+import ctypes
+import errno
+import fcntl
+import http.client
+import json
+import mmap
+import os
+import re
+import shutil
+import socket
+import struct
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+UPPERS = ("overlay.ext4", "upper.2", "upper.3")
+MERGED = ("merged.0", "merged.1")
+FICLONE = 0x40049409
+FICLONERANGE = 0x4020940D
+SECTOR = 512
+ACK = 16
+REQUESTED = 20
+SUBMITTED = 24
+SYNC_REQUEST = 28
+VERIFIED = 32
+SYNC_PROTOCOL = 36
+SYNC_FAILED = 2**32 - 1
+
+
+def resize(path, size):
+    with path.open("wb") as f:
+        f.truncate(size)
+
+
+def init(work, lower, parent):
+    size = lower.stat().st_size
+    if not size or size % SECTOR or (parent / "overlay.ext4").stat().st_size != size:
+        raise ValueError("expected a complete, sector-aligned disk of matching size")
+    for name in ("vmstate", "memory"):
+        if not (parent / name).is_file():
+            raise ValueError(f"parent lacks {name}")
+    work.mkdir(mode=0o700)
+    (work / "lower").symlink_to(lower.resolve())
+    for name in UPPERS + MERGED:
+        resize(work / name, size)
+    with (work / "epochs").open("xb") as f:
+        # A sparse mark bank can fault with SIGBUS when the disk fills.
+        try:
+            os.posix_fallocate(f.fileno(), 0, 4096 + 2 * (size // SECTOR))
+        except OSError as e:
+            if e.errno == errno.EOPNOTSUPP:
+                raise RuntimeError("epochs requires filesystem preallocation") from e
+            raise
+        f.write(struct.pack("=4I", 1, 0, 0, 0))
+        f.seek(SYNC_PROTOCOL)
+        f.write(struct.pack("=I", 1))
+    save_state(work, {"parent": str(parent.resolve()), "generation": 0})
+
+
+def save_state(work, state):
+    path = work / "state.new"
+    with path.open("w") as out:
+        json.dump(state, out)
+        out.flush()
+        os.fsync(out.fileno())
+    path.replace(work / "state.json")
+    sync_dir(work)
+
+
+class Words:
+    def __init__(self, table):
+        self.table = table
+        atomics = ctypes.CDLL("libatomic.so.1")
+        self.load = getattr(atomics, "__atomic_load_4")
+        self.load.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.load.restype = ctypes.c_uint32
+        self.store = getattr(atomics, "__atomic_store_4")
+        self.store.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int]
+        self.store.restype = None
+
+    def address(self, offset):
+        return ctypes.addressof(ctypes.c_char.from_buffer(self.table, offset))
+
+    def get(self, offset):
+        return self.load(self.address(offset), 2)
+
+    def set(self, offset, value):
+        self.store(self.address(offset), value, 3)
+
+
+class Connection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=120)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(str(self.path))
+
+
+def verify_peer(peer, control):
+    # Bind every connection (including resume) to the mapped inode. Even two
+    # simultaneous captures with swapped sockets must fail before pause.
+    pid, _, _ = struct.unpack(
+        "3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    )
+    with Path(f"/proc/{pid}/maps").open("rb") as maps:
+        for line in maps:
+            _, perms, offset, dev, inode, *_ = line.split()
+            if (
+                perms == b"rw-s"
+                and int(offset, 16) == 0
+                and int(inode) == control.st_ino
+            ):
+                major, minor = dev.split(b":")
+                if os.makedev(int(major, 16), int(minor, 16)) == control.st_dev:
+                    return
+    raise RuntimeError("API peer has not mapped this workspace")
+
+
+def api(sock, control, method, route, body):
+    conn = Connection(sock)
+    try:
+        conn.connect()
+        verify_peer(conn.sock, control)
+        conn.request(
+            method, route, json.dumps(body), {"Content-Type": "application/json"}
+        )
+        resp = conn.getresponse()
+        data = resp.read()
+        if resp.status != 204:
+            raise OSError(f"{route}: HTTP {resp.status}: {data!r}")
+    finally:
+        conn.close()
+
+
+def merge(parent, delta, output, ranges):
+    resize(output, parent.stat().st_size)
+    with parent.open("rb") as old, delta.open("rb") as src, output.open("r+b") as dst:
+        fcntl.ioctl(dst.fileno(), FICLONE, old.fileno())
+        align = os.fstatvfs(dst.fileno()).f_frsize
+        for offset, length in ranges:
+            end = offset + length
+            first = min(end, (offset + align - 1) // align * align)
+            last = max(first, end // align * align)
+            for begin, stop in [(offset, first), (last, end)]:
+                if begin == stop:
+                    continue
+                buf = os.pread(src.fileno(), stop - begin, begin)
+                if len(buf) != stop - begin or os.pwrite(
+                    dst.fileno(), buf, begin
+                ) != len(buf):
+                    raise OSError("short sector edge copy")
+            if last > first:
+                fcntl.ioctl(
+                    dst.fileno(),
+                    FICLONERANGE,
+                    struct.pack("=qQQQ", src.fileno(), first, last - first, first),
+                )
+        os.fsync(dst.fileno())
+
+
+def data_ranges(path):
+    with path.open("rb") as src:
+        off = 0
+        size = path.stat().st_size
+        while off < size:
+            try:
+                start = os.lseek(src.fileno(), off, os.SEEK_DATA)
+            except OSError as e:
+                if e.errno == errno.ENXIO:
+                    break
+                raise
+            off = min(size, os.lseek(src.fileno(), start, os.SEEK_HOLE))
+            yield start, off - start
+
+
+def clone_range(src, dst, start, target, length):
+    while length:
+        n = os.copy_file_range(
+            src.fileno(), dst.fileno(), min(length, 256 << 20), start, target
+        )
+        if not n:
+            raise OSError("short parent or delta pack")
+        start += n
+        target += n
+        length -= n
+
+
+def compose(parent, delta, path, ranges):
+    size = parent.stat().st_size
+    ranges = list(ranges)
+    pack_path = path.with_suffix(".pack")
+    with pack_path.open("x+b") as pack, delta.open("rb") as src:
+        for off, length in ranges:
+            if off + length > size:
+                raise ValueError("range outside parent")
+            src.seek(off)
+            remaining = length
+            while remaining:
+                data = src.read(min(remaining, 1 << 20))
+                if not data:
+                    raise OSError("short frozen range")
+                pack.write(data)
+                remaining -= len(data)
+        pack.flush()
+        os.fsync(pack.fileno())
+        with parent.open("rb") as old, path.open("xb") as dst:
+            clone_range(old, dst, 0, 0, size)
+            pos = 0
+            for off, length in ranges:
+                clone_range(pack, dst, pos, off, length)
+                pos += length
+            os.fsync(dst.fileno())
+    pack_path.unlink()
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish(parent, delta, capture, target, ranges, receipt):
+    if target.exists():
+        manifest = target / "manifest.json"
+        try:
+            published = json.loads(manifest.read_text())
+        except (OSError, ValueError) as e:
+            raise RuntimeError(
+                f"cannot validate published manifest {manifest}: {e}"
+            ) from e
+        if published != receipt:
+            raise FileExistsError("published generation conflicts with pending capture")
+        return
+    # Both source files for copy_file_range must be on the publisher mount.
+    tmp = Path(tempfile.mkdtemp(prefix=".sealed-", dir=target.parent))
+    try:
+        compose(parent / "overlay.ext4", delta, tmp / "overlay.ext4", ranges)
+        compose(
+            parent / "memory",
+            capture / "memory",
+            tmp / "memory",
+            data_ranges(capture / "memory"),
+        )
+        with (
+            (capture / "vmstate").open("rb") as src,
+            (tmp / "vmstate").open("xb") as out,
+        ):
+            shutil.copyfileobj(src, out)
+            out.flush()
+            os.fsync(out.fileno())
+        with (tmp / "manifest.json").open("x") as f:
+            json.dump(receipt, f)
+            f.flush()
+            os.fsync(f.fileno())
+        sync_dir(tmp)
+        tmp.rename(target)
+        sync_dir(target.parent)
+    finally:
+        if tmp.exists():
+            shutil.rmtree(tmp)
+
+
+def rollback_preparation(work, state):
+    # Never remove unexpected files, follow a staging symlink or roll back
+    # a request that might have consumed RAM dirty bits.
+    capture = work / f"capture-{state['pending']['generation']}"
+    try:
+        capture.rmdir()
+    except FileNotFoundError:
+        pass
+    del state["pending"]
+    save_state(work, state)
+
+
+def recover_preparation(work, words, state):
+    pending = state.get("pending")
+    if not pending or pending.get("phase") not in ("preparing", "snapshot"):
+        return False
+    g = pending["generation"]
+    # The shared mapping survives coordinator exit. Even if the state rename
+    # succeeded but its directory sync failed, PUT cannot precede this store.
+    if g != state["generation"] + 1 or words.get(0) != g or words.get(REQUESTED) == g:
+        return False
+    rollback_preparation(work, state)
+    return True
+
+
+def checkpoint(work, words, state, target, sock):
+    recover_preparation(work, words, state)
+    g = state["generation"] + 1
+    if (
+        "pending" in state
+        or g >= 2**32 - 1
+        or (words.get(0), words.get(4), words.get(8), words.get(12)) != (g, g - 1, 0, 1)
+        or words.get(SYNC_PROTOCOL) != 1
+        or (words.get(SUBMITTED), words.get(VERIFIED)) != (g - 1, g - 1)
+    ):
+        raise RuntimeError(
+            "checkpoint generation is busy or invalid, or drive unclaimed"
+        )
+    if target.exists():
+        raise FileExistsError(target)
+    capture = work / f"capture-{g}"
+    # Reconcile only an empty orphan left before the journal rename.
+    if capture.exists():
+        capture.rmdir()
+    capture.mkdir()
+    state["pending"] = {
+        "generation": g,
+        "target": str(target),
+        "id": str(uuid.uuid4()),
+        "phase": "preparing",
+    }
+    save_state(work, state)
+    size = (work / "lower").stat().st_size
+    sectors = size // SECTOR
+    resize(work / UPPERS[g % 3], size)
+    bank = 4096 + (g % 2) * sectors
+    words.table[bank : bank + sectors] = bytes(sectors)
+    control = (work / "epochs").stat()
+    words.set(ACK, 0)
+    try:
+        api(sock, control, "PATCH", "/vm", {"state": "Paused"})
+        if words.get(ACK) != g:
+            raise RuntimeError("paused VMM did not acknowledge this workspace")
+        state["pending"]["phase"] = "snapshot"
+        save_state(work, state)
+    except (OSError, http.client.HTTPException, RuntimeError):
+        rollback_preparation(work, state)
+        raise
+
+    words.set(ACK, 0)
+    words.set(REQUESTED, g)
+    api(
+        sock,
+        control,
+        "PUT",
+        "/snapshot/create",
+        {
+            "snapshot_type": "Diff",
+            "deferred_sync": True,
+            "snapshot_path": str(capture / "vmstate"),
+            "mem_file_path": str(capture / "memory"),
+        },
+    )
+    if words.get(8) or words.get(ACK) != g or words.get(SUBMITTED) != g:
+        raise RuntimeError(
+            "sealed snapshot failed or unacknowledged; VM remains paused"
+        )
+    words.set(0, g + 1)
+    api(sock, control, "PATCH", "/vm", {"state": "Resumed"})
+
+
+def verify_writers(work, words, g):
+    # Both callers enter finish after resume, or while deliberately paused.
+    # A matching receipt survives VMM exit. Never infer success from the cut,
+    # the merged watermark, or a fresh fd opened after a writeback error.
+    if not 0 < g < SYNC_FAILED or words.get(SUBMITTED) != g:
+        raise RuntimeError("missing sealed snapshot writer handoff")
+    if words.get(VERIFIED) == g:
+        return
+    words.set(SYNC_REQUEST, g)
+    deadline = time.monotonic() + 120
+    with (work / "epochs").open("rb") as control:
+        while True:
+            result = words.get(VERIFIED)
+            if result == g:
+                return
+            if result == SYNC_FAILED:
+                raise OSError(errno.EIO, "sealed snapshot writer sync failed")
+            if result != g - 1:
+                raise RuntimeError("invalid sealed snapshot writer generation")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("sealed snapshot writer sync still pending")
+            try:
+                fcntl.flock(control, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                time.sleep(0.001)
+            else:
+                # The VMM released its exclusive lock. Recheck in case it
+                # recorded a result between our first read and flock.
+                if words.get(VERIFIED) == result:
+                    raise RuntimeError("VMM exited before snapshot writer sync")
+
+
+def finish(work, words, state):
+    if recover_preparation(work, words, state):
+        raise RuntimeError("no snapshot requested; retry capture")
+    if "pending" not in state:
+        raise RuntimeError("no pending capture to finish")
+    pending = state["pending"]
+    g = pending["generation"]
+    if words.get(0) != g + 1 or words.get(4) not in (g - 1, g):
+        raise RuntimeError("pending generation does not match the live drive")
+    verify_writers(work, words, g)
+    sectors = (work / "lower").stat().st_size // SECTOR
+    start = 4096 + ((g - 1) % 2) * sectors
+    marks = words.table[start : start + sectors]
+    ranges = [
+        (m.start() * SECTOR, (m.end() - m.start()) * SECTOR)
+        for m in re.finditer(b"\x01+", marks)
+    ]
+    delta = work / UPPERS[(g - 1) % 3]
+    target = Path(pending["target"])
+    capture = work / f"capture-{g}"
+    with concurrent.futures.ThreadPoolExecutor(1) as worker:
+        sent = worker.submit(
+            publish,
+            Path(state["parent"]),
+            delta,
+            capture,
+            target,
+            ranges,
+            {
+                "generation": g,
+                "id": pending["id"],
+                "parent": Path(state["parent"]).name,
+            },
+        )
+        # The cut sealed g before any error in g + 1. A failed live drive
+        # no longer needs a new local view. Never advance its merge watermark
+        # unless we actually installed that view.
+        if words.get(4) != g and not words.get(8):
+            merge(work / MERGED[(g - 1) % 2], delta, work / MERGED[g % 2], ranges)
+            words.set(4, g)
+        sent.result()
+    committed = {"generation": g, "parent": str(target)}
+    try:
+        save_state(work, committed)
+    except OSError as error:
+        if json.loads((work / "state.json").read_text()) == committed:
+            raise RuntimeError(
+                f"generation {g} installed but workspace directory sync failed"
+            ) from error
+        raise
+    try:
+        shutil.rmtree(capture)
+    except OSError as error:
+        raise RuntimeError(
+            f"generation {g} committed; cleanup failed for {capture}"
+        ) from error
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    subs = parser.add_subparsers(dest="action", required=True)
+    create = subs.add_parser("init")
+    create.add_argument("workspace", type=Path)
+    create.add_argument("readonly_disk", type=Path)
+    create.add_argument("published_parent", type=Path)
+    cut = subs.add_parser("capture")
+    cut.add_argument("workspace", type=Path)
+    cut.add_argument("socket", type=Path)
+    cut.add_argument("target", type=Path)
+    retry = subs.add_parser("finish")
+    retry.add_argument("workspace", type=Path)
+    args = parser.parse_args()
+    work = args.workspace.resolve()
+    if args.action == "init":
+        init(work, args.readonly_disk, args.published_parent)
+        return
+    with (work / "lock").open("a+b") as lock, (work / "epochs").open("r+b") as fd:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with mmap.mmap(fd.fileno(), 0) as table:
+            words = Words(table)
+            state = json.loads((work / "state.json").read_text())
+            if args.action == "capture":
+                checkpoint(work, words, state, args.target.resolve(), args.socket)
+            finish(work, words, state)
+
+
+if __name__ == "__main__":
+    main()
