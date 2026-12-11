@@ -126,6 +126,15 @@ jobs:
           rustup component add rustfmt
           rustup target add x86_64-unknown-linux-musl
 
+      - name: Test block I/O and sealed checkpoint coordinator
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p vmm devices::virtio::block::virtio::io:: --locked
+          # Device fixtures share metrics keyed by the same drive ID.
+          cargo test -p vmm devices::virtio::block::virtio::device:: --locked -- --test-threads=1
+          python3 -m unittest discover -s tools/sealed-block -v
+
       - name: Build runtime bundle
         shell: bash
         run: |
@@ -167,6 +176,10 @@ jobs:
           )
           "${bundle_dir}/firecracker" --version |
             grep -F "Firecracker ${RELEASE_TAG%-akernel.*}"
+          test -x "${bundle_dir}/tools/sealed-block/checkpoint.py"
+          test "$(sha256sum "${bundle_dir}/tools/sealed-block/checkpoint.py" | cut -d ' ' -f 1)" = \
+            "$(jq -er '.sealed_block_helper.sha256' "${manifest}")"
+          python3 -m py_compile "${bundle_dir}/tools/sealed-block/checkpoint.py"
           file "${bundle_dir}/vmlinux" |
             grep -F "ELF 64-bit LSB executable"
 

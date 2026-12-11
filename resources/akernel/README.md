@@ -24,9 +24,14 @@ Candidate and promotion workflows deliberately form a two-step release:
    rebuilding them.
 
 Release tags use `vX.Y.Z-akernel.N`. A release archive contains the fork built
-VMM, the AKernel guest kernel, the resolved kernel configuration, licenses,
+VMM, the matched sealed-block checkpoint helper (`tools/sealed-block/checkpoint.py`),
+the AKernel guest kernel, the resolved kernel configuration, licenses,
 checksums, and a provenance manifest. The sandboxd-coupled guest agent and
 initrd are intentionally excluded.
+
+Running the sealed-block helper on the Linux host requires Python 3.10+
+and `libatomic.so.1` (the `libatomic1` package on Ubuntu). See the
+[workspace and filesystem requirements](../../docs/sealed-block-checkpoints.md).
 
 ## Opt-in PVM guest bundle
 

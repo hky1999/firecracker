@@ -81,6 +81,9 @@ base_kernel_config="${ROOT_DIR}/${base_config_path}"
     fail "missing Firecracker guest kernel config: ${base_kernel_config}"
 [ -f "${KERNEL_FRAGMENT}" ] ||
     fail "missing AKernel kernel fragment: ${KERNEL_FRAGMENT}"
+sealed_block_helper="${ROOT_DIR}/tools/sealed-block/checkpoint.py"
+[ -f "${sealed_block_helper}" ] ||
+    fail "missing sealed-block checkpoint helper: ${sealed_block_helper}"
 
 work_dir="$(mktemp -d)"
 cleanup() {
@@ -192,9 +195,11 @@ workflow_run_id="${GITHUB_RUN_ID:-local}"
 bundle_dir_name="release-${release_tag}-x86_64"
 bundle_dir="${work_dir}/package/${bundle_dir_name}"
 mkdir -p "${bundle_dir}/licenses/firecracker" \
-    "${bundle_dir}/licenses/linux"
+    "${bundle_dir}/licenses/linux" \
+    "${bundle_dir}/tools/sealed-block"
 
 install -m 0755 "${vmm_source_binary}" "${bundle_dir}/firecracker"
+install -m 0755 "${sealed_block_helper}" "${bundle_dir}/tools/sealed-block/checkpoint.py"
 install -m 0644 vmlinux "${bundle_dir}/vmlinux"
 install -m 0644 .config "${bundle_dir}/kernel.config"
 install -m 0644 COPYING "${bundle_dir}/licenses/linux/COPYING"
@@ -204,6 +209,7 @@ for license_file in LICENSE NOTICE THIRD-PARTY; do
 done
 
 vmm_sha256="$(sha256sum "${bundle_dir}/firecracker" | cut -d ' ' -f 1)"
+sealed_helper_sha256="$(sha256sum "${bundle_dir}/tools/sealed-block/checkpoint.py" | cut -d ' ' -f 1)"
 kernel_sha256="$(sha256sum "${bundle_dir}/vmlinux" | cut -d ' ' -f 1)"
 kernel_config_sha256="$(sha256sum "${bundle_dir}/kernel.config" | cut -d ' ' -f 1)"
 base_config_sha256="$(sha256sum "${base_kernel_config}" | cut -d ' ' -f 1)"
@@ -220,6 +226,8 @@ jq -n \
     --arg vmm_version "v${FIRECRACKER_VERSION}" \
     --arg vmm_url "https://github.com/${source_repository}/tree/${source_commit}" \
     --arg vmm_sha256 "${vmm_sha256}" \
+    --arg sealed_helper_path "tools/sealed-block/checkpoint.py" \
+    --arg sealed_helper_sha256 "${sealed_helper_sha256}" \
     --arg kernel_repository "${kernel_repository}" \
     --arg kernel_tag "${GUEST_KERNEL_TAG}" \
     --arg kernel_url "${kernel_url}" \
@@ -246,6 +254,10 @@ jq -n \
             version: $vmm_version,
             url: $vmm_url,
             binary_sha256: $vmm_sha256
+        },
+        sealed_block_helper: {
+            path: $sealed_helper_path,
+            sha256: $sealed_helper_sha256
         },
         guest_kernel: {
             repository: $kernel_repository,

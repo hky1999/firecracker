@@ -121,6 +121,12 @@ jobs:
             "$(jq -er '.vmm.binary_sha256' "${manifest}")"
           test "$(sha256sum "${bundle_dir}/vmlinux" | cut -d ' ' -f 1)" = \
             "$(jq -er '.guest_kernel.image_sha256' "${manifest}")"
+          if jq -e '.sealed_block_helper.sha256' "${manifest}" >/dev/null; then
+            helper_path="$(jq -er '.sealed_block_helper.path' "${manifest}")"
+            test -x "${bundle_dir}/${helper_path}"
+            test "$(sha256sum "${bundle_dir}/${helper_path}" | cut -d ' ' -f 1)" = \
+              "$(jq -er '.sealed_block_helper.sha256' "${manifest}")"
+          fi
 
           if gh release view "${release_tag}" \
             --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
