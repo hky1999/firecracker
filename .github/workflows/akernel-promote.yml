@@ -121,11 +121,20 @@ jobs:
             "$(jq -er '.vmm.binary_sha256' "${manifest}")"
           test "$(sha256sum "${bundle_dir}/vmlinux" | cut -d ' ' -f 1)" = \
             "$(jq -er '.guest_kernel.image_sha256' "${manifest}")"
-          if jq -e '.sealed_block_helper.sha256' "${manifest}" >/dev/null; then
-            helper_path="$(jq -er '.sealed_block_helper.path' "${manifest}")"
-            test -x "${bundle_dir}/${helper_path}"
+          # Only candidates built before the helper existed may omit it.
+          helper_path=tools/sealed-block/checkpoint.py
+          helper_source="$(git ls-tree "${commit}" -- "${helper_path}")"
+          if [[ -n "${helper_source}" ]]; then
+            test "$(jq -er '.sealed_block_helper.path' "${manifest}")" = "${helper_path}"
+            helper_member="${bundle_dir##*/}/${helper_path}"
+            test "$(tar -tvzf "${archive}" -- "${helper_member}" | cut -d " " -f 1)" = -rwxr-xr-x
+            test "$(stat -c %A -- "${bundle_dir}/${helper_path}")" = -rwxr-xr-x
+            git show "${commit}:${helper_path}" | cmp - "${bundle_dir}/${helper_path}"
             test "$(sha256sum "${bundle_dir}/${helper_path}" | cut -d ' ' -f 1)" = \
               "$(jq -er '.sealed_block_helper.sha256' "${manifest}")"
+          else
+            jq -e 'has("sealed_block_helper") | not' "${manifest}" >/dev/null
+            test ! -e "${bundle_dir}/${helper_path}"
           fi
 
           if gh release view "${release_tag}" \

@@ -133,6 +133,9 @@ jobs:
           cargo test -p vmm devices::virtio::block::virtio::io:: --locked
           # Device fixtures share metrics keyed by the same drive ID.
           cargo test -p vmm devices::virtio::block::virtio::device:: --locked -- --test-threads=1
+          cargo test -p vmm devices::virtio::block::virtio::writer_sync:: --locked
+          cargo test -p vmm device_manager::tests::sealed_ --locked -- --test-threads=1
+          cargo test -p vmm sync_compatibility_tests --locked
           python3 -m unittest discover -s tools/sealed-block -v
 
       - name: Build runtime bundle
@@ -166,9 +169,9 @@ jobs:
           test "$(jq -er '.vmm.source' "${manifest}")" = \
             "fork-source-build"
 
-          mkdir extracted
-          tar -xzf "${archive}" -C extracted
-          bundle_dir="extracted/release-${RELEASE_TAG}-x86_64"
+          extract_dir="$(mktemp -d "${RUNNER_TEMP}/firecracker-check.XXXXXX")"
+          tar -xzf "${archive}" -C "${extract_dir}"
+          bundle_dir="${extract_dir}/release-${RELEASE_TAG}-x86_64"
           cmp "${manifest}" "${bundle_dir}/manifest.json"
           (
             cd "${bundle_dir}"
@@ -176,10 +179,15 @@ jobs:
           )
           "${bundle_dir}/firecracker" --version |
             grep -F "Firecracker ${RELEASE_TAG%-akernel.*}"
-          test -x "${bundle_dir}/tools/sealed-block/checkpoint.py"
-          test "$(sha256sum "${bundle_dir}/tools/sealed-block/checkpoint.py" | cut -d ' ' -f 1)" = \
+          helper_path=tools/sealed-block/checkpoint.py
+          test "$(jq -er '.sealed_block_helper.path' "${manifest}")" = "${helper_path}"
+          helper_member="${bundle_dir##*/}/${helper_path}"
+          test "$(tar -tvzf "${archive}" -- "${helper_member}" | cut -d " " -f 1)" = -rwxr-xr-x
+          test "$(stat -c %A -- "${bundle_dir}/${helper_path}")" = -rwxr-xr-x
+          cmp "${GITHUB_WORKSPACE}/${helper_path}" "${bundle_dir}/${helper_path}"
+          test "$(sha256sum "${bundle_dir}/${helper_path}" | cut -d ' ' -f 1)" = \
             "$(jq -er '.sealed_block_helper.sha256' "${manifest}")"
-          python3 -m py_compile "${bundle_dir}/tools/sealed-block/checkpoint.py"
+          python3 -m py_compile "${bundle_dir}/${helper_path}"
           file "${bundle_dir}/vmlinux" |
             grep -F "ELF 64-bit LSB executable"
 
