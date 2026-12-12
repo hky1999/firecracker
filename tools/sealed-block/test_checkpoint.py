@@ -31,6 +31,28 @@ class CaptureTest(unittest.TestCase):
         self.work = self.root / "B"
         cp.init(self.work, self.parent / "overlay.ext4", self.parent)
 
+    def test_publish_retries_failed_parent_sync(self):
+        target = self.root / "G1"
+        receipt = {"generation": 1, "id": "pending", "parent": "G0"}
+        args = (self.parent, self.work / cp.UPPERS[0], self.parent, target, [], receipt)
+        with (
+            patch.object(cp, "sync_dir", side_effect=[None, OSError("parent")]),
+            self.assertRaisesRegex(OSError, "parent"),
+        ):
+            cp.publish(*args)
+        inode = target.stat().st_ino
+        with (
+            patch.object(cp, "sync_dir", side_effect=OSError("still pending")),
+            self.assertRaisesRegex(OSError, "still pending"),
+        ):
+            cp.publish(*args)
+        with patch.object(cp, "sync_dir", wraps=cp.sync_dir) as sync:
+            cp.publish(*args)
+            sync.assert_called_once_with(target.parent)
+        self.assertEqual(target.stat().st_ino, inode)
+        with self.assertRaises(FileExistsError):
+            cp.publish(*args[:-1], dict(receipt, id="different"))
+
     def test_publish_retry_after_local_merge_failure(self):
         target = self.root / "G1"
         with (

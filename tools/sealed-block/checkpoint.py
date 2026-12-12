@@ -242,6 +242,9 @@ def publish(parent, delta, capture, target, ranges, receipt):
             ) from e
         if published != receipt:
             raise FileExistsError("published generation conflicts with pending capture")
+        # A previous attempt may have renamed the complete generation but
+        # failed to persist its directory entry. Retry before advancing state.
+        sync_dir(target.parent)
         return
     # Both source files for copy_file_range must be on the publisher mount.
     tmp = Path(tempfile.mkdtemp(prefix=".sealed-", dir=target.parent))
