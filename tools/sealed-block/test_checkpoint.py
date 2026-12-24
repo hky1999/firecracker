@@ -54,55 +54,96 @@ class CaptureTest(unittest.TestCase):
             cp.publish(*args[:-1], dict(receipt, id="different"))
 
     def test_publish_retry_after_local_merge_failure(self):
-        target = self.root / "G1"
+        words, target = self.pending(False)
+        words.set(cp.VERIFIED, 1)
+        words.table[4097] = 1  # Mark an explicit zero overwrite.
+        capture = self.work / "capture-1"
+        cp.resize(capture / "memory", 8192)
+        with (capture / "memory").open("r+b") as f:
+            f.write(b"x" * 4096)
         with (
-            (self.work / "epochs").open("r+b") as f,
-            cp.mmap.mmap(f.fileno(), 0) as table,
+            patch.object(cp, "merge", side_effect=OSError("injected")),
+            self.assertRaisesRegex(OSError, "injected"),
         ):
-            words = cp.Words(table)
-            state = json.loads((self.work / "state.json").read_text())
-            delta = self.work / cp.UPPERS[0]
-            with delta.open("r+b") as f:
-                f.seek(512)
-                f.write(bytes(512))
-            table[4097] = 1
-            capture = self.work / "capture-1"
-            capture.mkdir()
-            cp.resize(capture / "memory", 8192)
-            with (capture / "memory").open("r+b") as f:
-                f.write(b"x" * 4096)
-            (capture / "vmstate").write_bytes(b"state-1")
-            state["pending"] = {"id": "capture", "target": str(target), "generation": 1}
-            words.set(cp.SUBMITTED, 1)
-            words.set(cp.VERIFIED, 1)
-            words.set(0, 2)
-            with (
-                patch.object(cp, "merge", side_effect=OSError("injected")),
-                self.assertRaises(OSError),
-            ):
-                cp.finish(self.work, words, state)
-            self.assertEqual(words.get(4), 0)
-            self.assertTrue(capture.is_dir())
-            self.assertEqual(
-                (target / "overlay.ext4").read_bytes(),
-                self.original[:512] + bytes(512) + self.original[1024:],
-            )
-            self.assertEqual(
-                (target / "memory").read_bytes(), b"x" * 4096 + self.original[4096:]
-            )
-            self.assertEqual((target / "vmstate").read_bytes(), b"state-1")
-            inode = target.stat().st_ino
-            with patch.object(cp, "merge") as merge:
-                cp.finish(self.work, words, state)
-                merge.assert_called_once()
-            self.assertEqual(words.get(4), 1)
-            self.assertEqual(target.stat().st_ino, inode)
-            self.assertFalse(capture.exists())
-            self.assertEqual((self.parent / "overlay.ext4").read_bytes(), self.original)
-            self.assertEqual(
-                json.loads((self.work / "state.json").read_text())["parent"],
-                str(target),
-            )
+            cp.finish(self.work, words, self.state())
+        self.assertEqual(words.get(4), 0)
+        self.assertTrue(capture.is_dir())
+        self.assertEqual(
+            (target / "overlay.ext4").read_bytes(),
+            self.original[:512] + bytes(512) + self.original[1024:],
+        )
+        self.assertEqual(
+            (target / "memory").read_bytes(), b"x" * 4096 + self.original[4096:]
+        )
+        self.assertEqual((target / "vmstate").read_bytes(), b"snapshot")
+        inode = target.stat().st_ino
+        # Retry after a failed merge cannot rely on the old parent name.
+        self.parent.rename(self.root / "retired")
+        with patch.object(cp, "merge") as merge:
+            cp.finish(self.work, words, self.state())
+            merge.assert_called_once()
+        self.assertEqual(words.get(4), 1)
+        self.assertEqual(target.stat().st_ino, inode)
+        self.assertFalse(capture.exists())
+        self.assert_committed(target)
+
+    def test_first_publish_rejects_incomplete_capture(self):
+        words, target = self.pending(False)
+        words.set(cp.VERIFIED, 1)
+        pending = self.state()
+        capture = self.work / "capture-1"
+        for path, length in (
+            (capture / "memory", 4096),
+            (capture / "memory", 12288),
+            (capture / "vmstate", 0),
+            (self.work / cp.UPPERS[0], 4096),
+        ):
+            with self.subTest(path=path, length=length), patch.object(cp, "merge"):
+                original = path.read_bytes()
+                cp.resize(path, length)
+                with self.assertRaisesRegex(RuntimeError, "invalid"):
+                    cp.finish(self.work, words, pending)
+                self.assertFalse(target.exists())
+                self.assertEqual(self.state(), pending)
+                self.assertTrue(capture.is_dir())
+                path.write_bytes(original)
+        with patch.object(cp, "merge"):
+            cp.finish(self.work, words, self.state())
+        self.assertEqual((target / "memory").read_bytes(), b"x" * 8192)
+
+    def test_second_capture_uses_local_geometry_and_checks_parent_identity(self):
+        words = self.words()
+        sock, _ = self.serve(words, iter([204] * 6))
+        first, second = self.root / "G1", self.root / "G2"
+        with patch.object(cp, "merge"):
+            cp.checkpoint(self.work, words, self.state(), first, sock)
+            cp.finish(self.work, words, self.state())
+            # A VMM can still have a valid lower fd when the original name
+            # goes away. The coordinator must not resolve that name again.
+            self.parent.rename(self.root / "held")
+            cp.checkpoint(self.work, words, self.state(), second, sock)
+            manifest = first / "manifest.json"
+            original = manifest.read_bytes()
+            foreign = dict(json.loads(original), id="another-vm")
+            manifest.write_text(json.dumps(foreign))
+            with self.assertRaisesRegex(RuntimeError, "parent"):
+                cp.finish(self.work, words, self.state())
+            self.assertFalse(second.exists())
+            self.assertIn("pending", self.state())
+            manifest.write_bytes(original)
+            cp.finish(self.work, words, self.state())
+        self.assertEqual((second / "overlay.ext4").read_bytes(), self.original)
+        self.assert_committed(second, 2)
+
+    def test_stale_pending_generation_cannot_advance_the_parent(self):
+        words, target = self.pending(False)
+        words.set(cp.VERIFIED, 1)
+        state = self.state()
+        state["generation"] = 1
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            cp.finish(self.work, words, state)
+        self.assertFalse(target.exists())
+        self.assertEqual(words.get(4), 0)
 
     def test_finish_rejects_incomplete_publication_with_matching_receipt(self):
         words, target = self.pending(False)
@@ -154,6 +195,17 @@ class CaptureTest(unittest.TestCase):
 
     def state(self):
         return json.loads((self.work / "state.json").read_text())
+
+    def assert_committed(self, target, generation=1):
+        manifest = json.loads((target / "manifest.json").read_text())
+        self.assertEqual(
+            self.state(),
+            {
+                "generation": generation,
+                "parent": str(target),
+                "parent_id": manifest["id"],
+            },
+        )
 
     def words(self):
         with (self.work / "epochs").open("r+b") as f:
@@ -508,8 +560,7 @@ class CaptureTest(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "committed.*cleanup"),
         ):
             cp.finish(self.work, words, self.state())
-        self.assertEqual(self.state(), {"generation": 1, "parent": str(target)})
-        self.assertTrue((target / "manifest.json").exists())
+        self.assert_committed(target)
 
     def test_snapshot_error_keeps_pending(self):
         words = self.words()
@@ -540,7 +591,7 @@ class CaptureTest(unittest.TestCase):
         )
         self.assertEqual(live.read_bytes(), b"z" * 8192)
         self.assertEqual([words.get(i) for i in (0, 4, 8)], [2, 0, 1])
-        self.assertEqual(self.state(), {"generation": 1, "parent": str(target)})
+        self.assert_committed(target)
         with self.assertRaisesRegex(RuntimeError, "busy or invalid"):
             cp.checkpoint(self.work, words, self.state(), self.root / "G2", sock)
 

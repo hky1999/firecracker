@@ -108,16 +108,25 @@ python3 tools/sealed-block/checkpoint.py capture /xfs/B /xfs/B/api /pub/G2
 python3 tools/sealed-block/checkpoint.py init /xfs/C /ro/G2/overlay.ext4 /pub/G2
 ```
 
+Keep the lower disk readable for the lifetime of the VM and the current
+publication parent immutable until the next publication commits. The helper
+gets disk geometry from the local mark banks. It does not reopen the original
+lower path to size subsequent generations. The VMM still needs the original
+backing data for untouched sectors. A storage backend that invalidates open
+files on unlink requires a separate retention mechanism.
+
 The capture command waits for publication and local merge while the resumed
 guest runs. A concurrent capture receives a busy error before pause. If a
 post-resume job fails, retain the workspace and run `finish /xfs/B` using
-the same script. It checks the pending generation and publication identity
-before retrying. After a rename, a retry checks the receipt and the type
-and size of the disk, RAM and vmstate files against the sealed inputs.
-Missing, truncated or symlinked members leave the capture pending. Keep
-published directories immutable. These metadata checks cannot detect
-same-size content changes. A failure on the next live generation still allows publication
-of the sealed generation. In that case `finish` skips any outstanding local
+the same script. Each new publication checks that its disk and sparse RAM
+files match the parent's logical sizes and that vmstate is nonempty.
+After the initial caller-supplied G0, the workspace records the parent's
+capture ID. The next publication checks that ID and generation before
+copying any ranges. After a rename, a retry checks the receipt and all
+three file types and lengths against the sealed inputs without requiring
+the old parent. These checks cannot detect same-size content changes.
+An error in the next live generation still allows publication of the
+sealed generation. In that case `finish` skips any outstanding local
 merge and leaves the merged word unchanged.
 
 Under the workspace lock, the CLI journals preparation and then persists the

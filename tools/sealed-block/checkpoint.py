@@ -26,6 +26,7 @@ MERGED = ("merged.0", "merged.1")
 FICLONE = 0x40049409
 FICLONERANGE = 0x4020940D
 SECTOR = 512
+HEADER = 4096
 ACK = 16
 REQUESTED = 20
 SUBMITTED = 24
@@ -40,13 +41,19 @@ def resize(path, size):
         f.truncate(size)
 
 
+def member_size(path):
+    member = path.lstat()
+    if not stat.S_ISREG(member.st_mode) or not member.st_size:
+        raise RuntimeError(f"invalid checkpoint member {path}")
+    return member.st_size
+
+
 def init(work, lower, parent):
     size = lower.stat().st_size
-    if not size or size % SECTOR or (parent / "overlay.ext4").stat().st_size != size:
+    if not size or size % SECTOR or member_size(parent / "overlay.ext4") != size:
         raise ValueError("expected a complete, sector-aligned disk of matching size")
     for name in ("vmstate", "memory"):
-        if not (parent / name).is_file():
-            raise ValueError(f"parent lacks {name}")
+        member_size(parent / name)
     work.mkdir(mode=0o700)
     (work / "lower").symlink_to(lower.resolve())
     for name in UPPERS + MERGED:
@@ -54,7 +61,7 @@ def init(work, lower, parent):
     with (work / "epochs").open("xb") as f:
         # A sparse mark bank can fault with SIGBUS when the disk fills.
         try:
-            os.posix_fallocate(f.fileno(), 0, 4096 + 2 * (size // SECTOR))
+            os.posix_fallocate(f.fileno(), 0, HEADER + 2 * (size // SECTOR))
         except OSError as e:
             if e.errno == errno.EOPNOTSUPP:
                 raise RuntimeError("epochs requires filesystem preallocation") from e
@@ -94,6 +101,14 @@ class Words:
 
     def set(self, offset, value):
         self.store(self.address(offset), value, 3)
+
+    def sectors(self):
+        # The VMM checked both mark banks against the opened disk on restore.
+        # The original lower name may no longer resolve to that file.
+        sectors, extra = divmod(len(self.table) - HEADER, 2)
+        if extra or sectors <= 0:
+            raise RuntimeError("invalid checkpoint mark banks")
+        return sectors
 
 
 class Connection(http.client.HTTPConnection):
@@ -196,8 +211,9 @@ def clone_range(src, dst, start, target, length):
         length -= n
 
 
-def compose(parent, delta, path, ranges):
-    size = parent.stat().st_size
+def compose(parent, delta, path, ranges, size):
+    if member_size(parent) != size:
+        raise RuntimeError(f"invalid {path.name} size relative to parent")
     ranges = list(ranges)
     pack_path = path.with_suffix(".pack")
     with pack_path.open("x+b") as pack, delta.open("rb") as src:
@@ -232,10 +248,7 @@ def sync_dir(path):
         os.close(fd)
 
 
-def verify_publication(target, receipt, delta, capture):
-    # A matching receipt identifies the attempted rename. It cannot prove
-    # that the complete output is still present. Use the sealed inputs, so
-    # the retry needs neither the old parent nor a scan of the payload.
+def read_receipt(target):
     manifest = target / "manifest.json"
     try:
         if not stat.S_ISDIR(target.lstat().st_mode) or not stat.S_ISREG(
@@ -243,44 +256,59 @@ def verify_publication(target, receipt, delta, capture):
         ):
             raise ValueError("expected a directory with a regular manifest")
         published = json.loads(manifest.read_text())
-    except (OSError, ValueError) as e:
+        if not isinstance(published, dict):
+            raise TypeError("expected a receipt object")
+        return published
+    except (OSError, TypeError, ValueError) as e:
         raise RuntimeError(f"cannot validate published manifest {manifest}: {e}") from e
-    if published != receipt:
+
+
+def verify_publication(target, receipt, sizes):
+    # A retry after rename no longer requires the old parent.
+    if read_receipt(target) != receipt:
         raise FileExistsError("published generation conflicts with pending capture")
-    for name, source in (
-        ("overlay.ext4", delta),
-        ("memory", capture / "memory"),
-        ("vmstate", capture / "vmstate"),
-    ):
+    for name, expected in sizes.items():
         try:
-            member = (target / name).lstat()
-            expected = source.stat().st_size
-        except OSError as e:
+            actual = member_size(target / name)
+        except (OSError, RuntimeError) as e:
             raise RuntimeError(f"cannot validate published member {name}: {e}") from e
-        if (
-            not stat.S_ISREG(member.st_mode)
-            or member.st_size != expected
-            or expected == 0
-        ):
+        if actual != expected:
             raise RuntimeError(f"invalid published member {name}")
 
 
-def publish(parent, delta, capture, target, ranges, receipt):
+def publish(parent, delta, capture, target, ranges, receipt, parent_id=None):
+    sizes = {
+        "overlay.ext4": member_size(delta),
+        "memory": member_size(capture / "memory"),
+        "vmstate": member_size(capture / "vmstate"),
+    }
     if target.exists():
-        verify_publication(target, receipt, delta, capture)
+        verify_publication(target, receipt, sizes)
         # A previous attempt may have renamed the complete generation but
         # failed to persist its directory entry. Retry before advancing state.
         sync_dir(target.parent)
         return
+    # G0 is supplied and retained by the caller. Later parents are our own
+    # publications. A reused directory name must not splice two VMs together.
+    if receipt["generation"] > 1:
+        previous = read_receipt(parent)
+        if (
+            not parent_id
+            or previous.get("id") != parent_id
+            or previous.get("generation") != receipt["generation"] - 1
+        ):
+            raise RuntimeError("checkpoint parent identity changed")
     # Both source files for copy_file_range must be on the publisher mount.
     tmp = Path(tempfile.mkdtemp(prefix=".sealed-", dir=target.parent))
     try:
-        compose(parent / "overlay.ext4", delta, tmp / "overlay.ext4", ranges)
+        disk = "overlay.ext4"
+        compose(parent / disk, delta, tmp / disk, ranges, sizes[disk])
         compose(
             parent / "memory",
             capture / "memory",
             tmp / "memory",
             data_ranges(capture / "memory"),
+            sizes["memory"],
         )
         with (
             (capture / "vmstate").open("rb") as src,
@@ -353,10 +381,9 @@ def checkpoint(work, words, state, target, sock):
         "phase": "preparing",
     }
     save_state(work, state)
-    size = (work / "lower").stat().st_size
-    sectors = size // SECTOR
-    resize(work / UPPERS[g % 3], size)
-    bank = 4096 + (g % 2) * sectors
+    sectors = words.sectors()
+    resize(work / UPPERS[g % 3], sectors * SECTOR)
+    bank = HEADER + (g % 2) * sectors
     words.table[bank : bank + sectors] = bytes(sectors)
     control = (work / "epochs").stat()
     words.set(ACK, 0)
@@ -431,17 +458,23 @@ def finish(work, words, state):
         raise RuntimeError("no pending capture to finish")
     pending = state["pending"]
     g = pending["generation"]
-    if words.get(0) != g + 1 or words.get(4) not in (g - 1, g):
+    if (
+        g != state["generation"] + 1
+        or words.get(0) != g + 1
+        or words.get(4) not in (g - 1, g)
+    ):
         raise RuntimeError("pending generation does not match the live drive")
     verify_writers(work, words, g)
-    sectors = (work / "lower").stat().st_size // SECTOR
-    start = 4096 + ((g - 1) % 2) * sectors
+    sectors = words.sectors()
+    delta = work / UPPERS[(g - 1) % 3]
+    if member_size(delta) != sectors * SECTOR:
+        raise RuntimeError("invalid sealed disk size")
+    start = HEADER + ((g - 1) % 2) * sectors
     marks = words.table[start : start + sectors]
     ranges = [
         (m.start() * SECTOR, (m.end() - m.start()) * SECTOR)
         for m in re.finditer(b"\x01+", marks)
     ]
-    delta = work / UPPERS[(g - 1) % 3]
     target = Path(pending["target"])
     capture = work / f"capture-{g}"
     with concurrent.futures.ThreadPoolExecutor(1) as worker:
@@ -457,6 +490,7 @@ def finish(work, words, state):
                 "id": pending["id"],
                 "parent": Path(state["parent"]).name,
             },
+            state.get("parent_id"),
         )
         # The cut sealed g before any error in g + 1. A failed live drive
         # no longer needs a new local view. Never advance its merge watermark
@@ -465,7 +499,7 @@ def finish(work, words, state):
             merge(work / MERGED[(g - 1) % 2], delta, work / MERGED[g % 2], ranges)
             words.set(4, g)
         sent.result()
-    committed = {"generation": g, "parent": str(target)}
+    committed = {"generation": g, "parent": str(target), "parent_id": pending["id"]}
     try:
         save_state(work, committed)
     except OSError as error:
