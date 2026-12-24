@@ -235,12 +235,20 @@ pub fn create_snapshot(
     }
 
     let defer_sync = params.defer_snapshot_sync();
-    let generation = vmm
-        .writer_sync
-        .as_ref()
-        .map(|worker| worker.generation(defer_sync))
-        .transpose()
-        .map_err(CreateSnapshotError::InvalidParams)?;
+    let generation = if let Some(worker) = &vmm.writer_sync {
+        if vmm.instance_info.state != crate::vmm_config::instance_info::VmState::Paused {
+            return Err(CreateSnapshotError::InvalidParams(
+                "sealed snapshots require a paused VM",
+            ));
+        }
+        Some(
+            worker
+                .generation(defer_sync)
+                .map_err(CreateSnapshotError::InvalidParams)?,
+        )
+    } else {
+        None
+    };
     if let Some(path) = params.fs_state_path.as_deref() {
         // The sealed worker only owns the state and memory files.
         vmm.prepare_virtio_fs_snapshot(path, defer_sync && generation.is_none())?;
@@ -284,18 +292,18 @@ pub fn create_snapshot(
         Ok(())
     };
 
-    match (snapshot_result, finish_result) {
-        (Err(snapshot_error), _) => Err(snapshot_error),
-        (Ok((state, memory)), finish) => {
-            finish?;
-            if let (Some(worker), Some(g)) = (&vmm.writer_sync, generation) {
-                worker
-                    .submit(g, state, memory, defer_sync)
-                    .map_err(CreateSnapshotError::InvalidParams)?;
-            }
-            Ok(())
-        }
+    let files = snapshot_result.and_then(|files| finish_result.map(|()| files));
+    if let (Some(worker), Some(g)) = (&vmm.writer_sync, generation) {
+        // Even a failed capture can have consumed KVM dirty bits. A second
+        // diff from the same parent would silently omit those pages.
+        let (state, memory) = files.inspect_err(|_| worker.fail())?;
+        worker
+            .submit(g, state, memory, defer_sync)
+            .map_err(CreateSnapshotError::InvalidParams)?;
+    } else {
+        files?;
     }
+    Ok(())
 }
 
 fn snapshot_state_to_file(

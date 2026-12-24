@@ -77,6 +77,9 @@ Deploy the VMM and helper together. The sealed worker starts before VMM
 seccomp installation and applies the same VMM filter before accepting work.
 The VMM holds an exclusive flock on `epochs` for the mapping lifetime.
 Each VMM needs a fresh workspace, even after an exit before the first cut.
+Both boot and restore require dirty page tracking and Writeback caching for
+the sealed drive. Snapshot creation requires a paused VM. A request that
+fails these checks does not consume a dirty window.
 The coordinator uses bank `(epoch - 1) % 2` for the active generation and
 leaves the claim untouched. Only boot and restore can construct layers.
 Other drives cannot use any layer or control inode, including through a
@@ -137,8 +140,10 @@ epoch is set. Check VM state after a lost pause response. A cleanup error
 after commit leaves the new parent installed. Remove only the named obsolete
 staging directory after verifying the commit.
 
-A writer error permanently blocks publication and further captures. The
-disk epoch has already rotated, but the parent remains unchanged. If the
+A capture failure after VMM preflight permanently blocks new snapshots
+because KVM may already have cleared dirty bits. A deferred writer error
+also blocks publication of that cut even if the disk epoch has already
+rotated. Neither advances the published parent. If the
 VMM exits before recording success, `finish` fails closed. A verified cut
 can still be published after VMM exit. A 120-second wait timeout leaves the
 request pending for retry. A pre-cut failure can consume dirty bits. For an

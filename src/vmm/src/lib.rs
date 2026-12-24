@@ -489,7 +489,7 @@ impl Vmm {
             .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
         kvm_vm.pause_vcpus()?;
         self.instance_info.state = VmState::Paused;
-        if std::env::var_os("FC_SEALED_BLOCK_PATH").is_some() {
+        if self.writer_sync.is_some() {
             self.device_manager.acknowledge_sealed();
         }
         Ok(())
@@ -519,9 +519,7 @@ impl Vmm {
         // state before we save device state, that interrupt will never be delivered to the guest
         // upon resuming from the snapshot.
         let device_states = self.device_manager.save();
-        if std::env::var_os("FC_SEALED_BLOCK_PATH").is_some()
-            && !self.device_manager.acknowledge_sealed()
-        {
+        if self.writer_sync.is_some() && !self.device_manager.acknowledge_sealed() {
             return Err(MicrovmStateError::NotAllowed(
                 "sealed drive missing or failed".into(),
             ));

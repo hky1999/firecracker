@@ -137,43 +137,62 @@ impl std::convert::From<linux_loader::cmdline::Error> for StartMicrovmError {
     }
 }
 
-// Check the final device list, including any replacements made during preboot.
+// Resolve the opt-in during construction. Runtime operations use the resulting
+// worker, never a fresh environment lookup.
 fn prepare_sealed_drive(
     resources: &VmResources,
     filters: &BpfThreadMap,
 ) -> Result<Option<WriterSync>, StartMicrovmError> {
-    if std::env::var_os("FC_SEALED_BLOCK_PATH").is_some() {
-        let mut sealed = resources.block.devices.iter().filter_map(|device| {
-            let block = device.lock().expect("Poisoned lock");
-            let Block::Virtio(block) = &*block else {
-                return None;
-            };
-            let engine = &block.disk.file_engine;
-            Some((engine.sealed_files()?.clone(), engine.sealed_epochs()?))
-        });
-        let (Some((files, epochs)), None) = (sealed.next(), sealed.next()) else {
-            return Err(StartMicrovmError::OpenBlockDevice(io::Error::other(
-                "FC_SEALED_BLOCK_PATH must match exactly one writable Async drive",
-            )));
-        };
-        for device in &resources.block.devices {
-            if let Block::Virtio(block) = &mut *device.lock().expect("Poisoned lock")
-                && block.disk.file_engine.sealed_files().is_none()
-            {
-                block
-                    .disk
-                    .reserve(&files)
-                    .map_err(|e| StartMicrovmError::OpenBlockDevice(io::Error::other(e)))?;
-            }
-        }
-        let filter = filters
-            .get("vmm")
-            .ok_or_else(|| StartMicrovmError::MissingSeccompFilters("vmm".into()))?;
-        return WriterSync::start(epochs, filter.clone())
-            .map(Some)
-            .map_err(StartMicrovmError::OpenBlockDevice);
+    std::env::var_os("FC_SEALED_BLOCK_PATH")
+        .map(|_| start_sealed_drive(resources, filters))
+        .transpose()
+}
+
+// Check the final device list, including any replacements made during preboot.
+fn start_sealed_drive(
+    resources: &VmResources,
+    filters: &BpfThreadMap,
+) -> Result<WriterSync, StartMicrovmError> {
+    use crate::devices::virtio::block::CacheType;
+
+    let invalid = |reason| StartMicrovmError::OpenBlockDevice(io::Error::other(reason));
+    if !resources.machine_config.track_dirty_pages {
+        return Err(invalid("sealed snapshots require dirty page tracking"));
     }
-    Ok(None)
+    let mut sealed = resources.block.devices.iter().filter_map(|device| {
+        let block = device.lock().expect("Poisoned lock");
+        let Block::Virtio(block) = &*block else {
+            return None;
+        };
+        let engine = &block.disk.file_engine;
+        Some((
+            block.cache_type,
+            engine.sealed_files()?.clone(),
+            engine.sealed_epochs()?,
+        ))
+    });
+    let (Some((cache, files, epochs)), None) = (sealed.next(), sealed.next()) else {
+        return Err(invalid(
+            "FC_SEALED_BLOCK_PATH must match exactly one writable Async drive",
+        ));
+    };
+    if cache != CacheType::Writeback {
+        return Err(invalid("sealed drives require Writeback caching"));
+    }
+    for device in &resources.block.devices {
+        if let Block::Virtio(block) = &mut *device.lock().expect("Poisoned lock")
+            && block.disk.file_engine.sealed_files().is_none()
+        {
+            block
+                .disk
+                .reserve(&files)
+                .map_err(|e| StartMicrovmError::OpenBlockDevice(io::Error::other(e)))?;
+        }
+    }
+    let filter = filters
+        .get("vmm")
+        .ok_or_else(|| StartMicrovmError::MissingSeccompFilters("vmm".into()))?;
+    WriterSync::start(epochs, filter.clone()).map_err(StartMicrovmError::OpenBlockDevice)
 }
 
 /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
@@ -906,6 +925,27 @@ pub(crate) mod tests {
                 cache_type,
             }
         }
+    }
+
+    #[test]
+    fn sealed_drive_checks_final_boot_and_restore_configuration() {
+        use crate::devices::virtio::block::virtio::test_utils::sealed_block;
+
+        let mut resources = VmResources::default();
+        let filters = crate::seccomp::get_empty_filters();
+        let (_root, mut block) = sealed_block(false);
+        block.cache_type = CacheType::Writeback;
+        let drive = Arc::new(Mutex::new(Block::Virtio(block)));
+        resources.block.devices.push_back(drive.clone());
+        start_sealed_drive(&resources, &filters).unwrap_err();
+        resources.machine_config.track_dirty_pages = true;
+        start_sealed_drive(&resources, &filters).unwrap();
+        if let Block::Virtio(block) = &mut *drive.lock().unwrap() {
+            block.cache_type = CacheType::Unsafe;
+        }
+        start_sealed_drive(&resources, &filters).unwrap_err();
+        resources.block.devices.clear();
+        start_sealed_drive(&resources, &filters).unwrap_err();
     }
 
     fn cmdline_contains(cmdline: &Cmdline, slug: &str) -> bool {

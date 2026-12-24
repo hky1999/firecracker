@@ -107,6 +107,7 @@ impl WriterSync {
         }
         if g == 0
             || g == FAILED
+            || self.epochs.load(8) != 0
             || self.epochs.load(SYNC_REQUEST) >= g
             || self.epochs.load(SUBMITTED) != g - 1
             || self.epochs.load(VERIFIED) != g - 1
@@ -117,6 +118,10 @@ impl WriterSync {
         Ok(g)
     }
 
+    pub(crate) fn fail(&self) {
+        self.epochs.word(VERIFIED).store(FAILED, Ordering::Release);
+    }
+
     pub(crate) fn submit(
         &self,
         g: u32,
@@ -125,9 +130,10 @@ impl WriterSync {
         deferred: bool,
     ) -> Result<(), &'static str> {
         if deferred {
-            self.sender
-                .try_send((g, state, memory))
-                .map_err(|_| "sealed writer handoff failed")?;
+            self.sender.try_send((g, state, memory)).map_err(|_| {
+                self.fail();
+                "sealed writer handoff failed"
+            })?;
         } else {
             self.epochs.word(VERIFIED).store(g, Ordering::Release);
         }
@@ -170,6 +176,38 @@ mod tests {
             err.get_ref().unwrap().downcast_ref::<InstallationError>(),
             Some(InstallationError::Prctl(_))
         ));
+    }
+
+    #[test]
+    fn failed_snapshot_cannot_recapture_the_same_dirty_window() {
+        use crate::persist::{CreateSnapshotError, VmInfo, create_snapshot};
+        use crate::vmm_config::instance_info::VmState;
+
+        let mut vmm = crate::builder::tests::default_vmm();
+        let info = VmInfo::from(&vmm);
+        let params = serde_json::from_str(
+            r#"{"snapshot_type":"Diff","snapshot_path":"unused","mem_file_path":"unused-mem","deferred_sync":true}"#,
+        )
+        .unwrap();
+        vmm.writer_sync = Some(worker());
+        // Preflight does not touch the drive or poison the next attempt.
+        vmm.instance_info.state = VmState::Running;
+        assert!(matches!(
+            create_snapshot(&mut vmm, &info, &params),
+            Err(CreateSnapshotError::InvalidParams(_))
+        ));
+        vmm.writer_sync.as_ref().unwrap().generation(true).unwrap();
+        vmm.instance_info.state = VmState::Paused;
+        // Device save cannot acknowledge a missing sealed drive.
+        assert!(matches!(
+            create_snapshot(&mut vmm, &info, &params),
+            Err(CreateSnapshotError::MicrovmState(_))
+        ));
+        let worker = vmm.writer_sync.as_ref().unwrap();
+        assert_eq!(worker.epochs.load(VERIFIED), FAILED);
+        assert_eq!(worker.epochs.load(8), 0);
+        worker.generation(true).unwrap_err();
+        worker.generation(false).unwrap_err();
     }
 
     #[test]
