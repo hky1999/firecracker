@@ -100,7 +100,7 @@ mkdir -p "${output_dir}" "${work_dir}/linux" "${work_dir}/package"
 log "building Firecracker VMM from ${ROOT_DIR} (musl release)"
 (
     cd "${ROOT_DIR}"
-    cargo build --release --target x86_64-unknown-linux-musl -p firecracker
+    cargo build --locked --release --target x86_64-unknown-linux-musl -p firecracker
 )
 # The repository .cargo/config.toml redirects target-dir to
 # build/cargo_target, an exported CARGO_TARGET_DIR overrides it, and a

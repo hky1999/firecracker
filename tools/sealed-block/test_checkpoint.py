@@ -29,7 +29,29 @@ class CaptureTest(unittest.TestCase):
             (self.parent / name).write_bytes(self.original)
         (self.parent / "vmstate").write_bytes(b"state-0")
         self.work = self.root / "B"
-        cp.init(self.work, self.parent / "overlay.ext4", self.parent)
+        self.init_workspace(self.work)
+
+    def init_workspace(self, work):
+        # Keep protocol tests runnable on CI filesystems without reflinks.
+        # Real FICLONE and FICLONERANGE are exercised by the merge test.
+        with patch.object(fcntl, "ioctl") as clone:
+            cp.init(work, self.parent / "overlay.ext4", self.parent)
+            clone.assert_called_once()
+
+    def test_init_failure_does_not_leave_a_claimable_workspace(self):
+        path = self.root / "new"
+        for module, method in ((cp.ctypes, "CDLL"), (fcntl, "ioctl")):
+            with (
+                self.subTest(method=method),
+                patch.object(module, method, side_effect=OSError("unavailable")),
+                self.assertRaisesRegex(OSError, "unavailable"),
+            ):
+                cp.init(path, self.parent / "overlay.ext4", self.parent)
+            self.assertFalse(path.exists())
+        self.init_workspace(path)
+        with self.assertRaises(FileExistsError):
+            cp.init(path, self.parent / "overlay.ext4", self.parent)
+        self.assertTrue((path / "state.json").is_file())
 
     def test_publish_retries_failed_parent_sync(self):
         target = self.root / "G1"
@@ -152,6 +174,7 @@ class CaptureTest(unittest.TestCase):
         pending = self.state()
         # The rename completed but the caller never saw a durable commit.
         with (
+            patch.object(cp, "merge"),
             patch.object(cp, "sync_dir", side_effect=[None, OSError("parent sync")]),
             self.assertRaisesRegex(OSError, "parent sync"),
         ):
@@ -338,7 +361,7 @@ class CaptureTest(unittest.TestCase):
 
     def test_swapped_claimed_workspaces(self):
         other = self.root / "other"
-        cp.init(other, self.parent / "overlay.ext4", self.parent)
+        self.init_workspace(other)
         words = self.words()
         words.set(12, 1)
         with (

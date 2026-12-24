@@ -55,10 +55,19 @@ def init(work, lower, parent):
     for name in ("vmstate", "memory"):
         member_size(parent / name)
     work.mkdir(mode=0o700)
+    try:
+        init_workspace(work, lower, parent, size)
+    except Exception:
+        # Only this invocation's new workspace can be removed.
+        shutil.rmtree(work)
+        raise
+
+
+def init_workspace(work, lower, parent, size):
     (work / "lower").symlink_to(lower.resolve())
     for name in UPPERS + MERGED:
         resize(work / name, size)
-    with (work / "epochs").open("xb") as f:
+    with (work / "epochs").open("x+b") as f:
         # A sparse mark bank can fault with SIGBUS when the disk fills.
         try:
             os.posix_fallocate(f.fileno(), 0, HEADER + 2 * (size // SECTOR))
@@ -66,9 +75,14 @@ def init(work, lower, parent):
             if e.errno == errno.EOPNOTSUPP:
                 raise RuntimeError("epochs requires filesystem preallocation") from e
             raise
-        f.write(struct.pack("=4I", 1, 0, 0, 0))
-        f.seek(SYNC_PROTOCOL)
-        f.write(struct.pack("=I", 1))
+        # Exercise libatomic before a VMM can claim the workspace.
+        with mmap.mmap(f.fileno(), 0) as table:
+            words = Words(table)
+            words.set(0, 1)
+            words.set(SYNC_PROTOCOL, 1)
+    # Discover an unsupported local merge before consuming any dirty bits.
+    with (work / MERGED[0]).open("rb") as src, (work / MERGED[1]).open("r+b") as dst:
+        fcntl.ioctl(dst.fileno(), FICLONE, src.fileno())
     save_state(work, {"parent": str(parent.resolve()), "generation": 0})
 
 

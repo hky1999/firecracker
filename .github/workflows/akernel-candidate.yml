@@ -79,6 +79,7 @@ jobs:
             file \
             flex \
             jq \
+            libatomic1 \
             libelf-dev \
             libssl-dev
 
@@ -130,12 +131,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test -p vmm devices::virtio::block::virtio::io:: --locked
           # Device fixtures share metrics keyed by the same drive ID.
-          cargo test -p vmm devices::virtio::block::virtio::device:: --locked -- --test-threads=1
-          cargo test -p vmm devices::virtio::block::virtio::writer_sync:: --locked
-          cargo test -p vmm device_manager::tests::sealed_ --locked -- --test-threads=1
-          cargo test -p vmm sync_compatibility_tests --locked
+          cargo test -p vmm --lib --locked -- --test-threads=1 \
+            devices::virtio::block::virtio:: io_uring:: \
+            builder::tests::sealed_ device_manager::tests::sealed_ sync_compatibility_tests
           python3 -m unittest discover -s tools/sealed-block -v
 
       - name: Build runtime bundle

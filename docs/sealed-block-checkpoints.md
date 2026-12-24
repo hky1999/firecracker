@@ -91,7 +91,10 @@ Use a trusted private workspace on reflink-enabled XFS, an immutable generation
 visible on both a read-only JuiceFS mount and a writable publisher mount, and
 Linux Python 3.10+ with libatomic. Use the same G0 on both mounts. Configure
 the snapshot's drive path as `overlay.ext4`, io_engine Async, cache Writeback,
-and enable KVM dirty tracking on restore. Start the VMM with the workspace
+and enable KVM dirty tracking on restore. Initialization checks the local
+clone operation and the atomic control words before committing a workspace.
+It removes its own new workspace on setup failure and leaves existing
+workspaces alone. Start the VMM with the workspace
 as its working directory. `FC_SEALED_BLOCK_PATH` must resolve to the same device
 and inode as exactly one writable Async drive. Keep the workspace files next
 to that drive's configured path. When using a jail, expose all paths inside
