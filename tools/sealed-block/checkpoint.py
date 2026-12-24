@@ -229,6 +229,28 @@ def compose(parent, delta, path, ranges, size):
     if member_size(parent) != size:
         raise RuntimeError(f"invalid {path.name} size relative to parent")
     ranges = list(ranges)
+    # A local frozen file is already a suitable copy source. In particular
+    # the first Full must not be packed, synced and copied again on XFS.
+    full = ranges == [(0, size)]
+    local = delta.stat().st_dev == path.parent.stat().st_dev
+    if full or local:
+        with delta.open("rb") as src, path.open("xb") as dst:
+            if not full:
+                with parent.open("rb") as old:
+                    clone_range(old, dst, 0, 0, size)
+            if local:
+                for off, length in ranges:
+                    if off + length > size:
+                        raise ValueError("range outside parent")
+                    clone_range(src, dst, off, off, length)
+            else:
+                # A complete overwrite needs only one sequential upload.
+                shutil.copyfileobj(src, dst, 1 << 20)
+                dst.flush()
+                if os.fstat(dst.fileno()).st_size != size:
+                    raise OSError("short frozen range")
+            os.fsync(dst.fileno())
+        return
     pack_path = path.with_suffix(".pack")
     with pack_path.open("x+b") as pack, delta.open("rb") as src:
         for off, length in ranges:

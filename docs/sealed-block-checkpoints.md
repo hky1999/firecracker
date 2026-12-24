@@ -34,10 +34,13 @@ compacting the local view, or publishing disk and memory to shared storage.
    Three upper slots plus two cumulative slots bound local disk file count.
    A 2 GiB disk requires 16 MiB of sector stamps and 8 MiB of mark banks.
 4. In parallel, build G1 in a temporary directory on a writable JuiceFS mount.
-   Use same-filesystem copy_file_range to clone G0's disk and memory; pack
-   frozen dirty sectors and allocated extents of the sparse RAM diff, then
-   overlay the ranges from each pack. Copy vmstate, sync and rename the
-   directory. G2 uses published G1 as its parent; B keeps reading untouched
+   Use same-filesystem copy_file_range to clone G0's disk and memory. Pack
+   frozen dirty sectors and allocated extents of the sparse RAM diff on the
+   publication mount, then overlay the ranges from each pack. If the frozen
+   file already resides on that filesystem, copy its ranges directly.
+   A complete overwrite skips the parent and pack and uses one sequential
+   upload or a local range copy. Copy vmstate, sync and rename the directory.
+   G2 uses published G1 as its parent. B keeps reading untouched
    sectors from G0. C opens just its chosen complete generation. JuiceFS
    compaction and object traffic depend on the mount and chunk layout.
 

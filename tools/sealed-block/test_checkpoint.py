@@ -38,6 +38,18 @@ class CaptureTest(unittest.TestCase):
             cp.init(work, self.parent / "overlay.ext4", self.parent)
             clone.assert_called_once()
 
+    def test_local_composition_and_complete_overwrite(self):
+        parent = self.parent / "memory"
+        delta = self.root / "capture"
+        delta.write_bytes(b"b" * 4096 + bytes(4096))
+        with patch.object(cp, "clone_range", wraps=cp.clone_range) as clone:
+            cp.compose(parent, delta, self.root / "full", [(0, 8192)], 8192)
+            clone.assert_called_once()
+        self.assertEqual((self.root / "full").read_bytes(), delta.read_bytes())
+        cp.compose(parent, delta, self.root / "diff", [(4096, 4096)], 8192)
+        self.assertEqual((self.root / "diff").read_bytes(), b"a" * 4096 + bytes(4096))
+        self.assertEqual(parent.read_bytes(), self.original)
+
     def test_init_failure_does_not_leave_a_claimable_workspace(self):
         path = self.root / "new"
         for module, method in ((cp.ctypes, "CDLL"), (fcntl, "ioctl")):
