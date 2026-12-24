@@ -104,6 +104,54 @@ class CaptureTest(unittest.TestCase):
                 str(target),
             )
 
+    def test_finish_rejects_incomplete_publication_with_matching_receipt(self):
+        words, target = self.pending(False)
+        words.set(cp.VERIFIED, 1)
+        capture = self.work / "capture-1"
+        pending = self.state()
+        # The rename completed but the caller never saw a durable commit.
+        with (
+            patch.object(cp, "sync_dir", side_effect=[None, OSError("parent sync")]),
+            self.assertRaisesRegex(OSError, "parent sync"),
+        ):
+            cp.finish(self.work, words, pending)
+        for name in ("memory", "vmstate", "overlay.ext4"):
+            member = target / name
+            original = self.root / "saved"
+            member.rename(original)
+            for damage in ("missing", "truncated", "symlink"):
+                if damage == "truncated":
+                    member.write_bytes(b"x")
+                elif damage == "symlink":
+                    member.symlink_to(original)
+                with self.assertRaisesRegex(
+                    RuntimeError, f"published member {name}", msg=damage
+                ):
+                    cp.finish(self.work, words, self.state())
+                self.assertEqual(self.state(), pending)
+                self.assertTrue(capture.is_dir())
+                member.unlink(missing_ok=True)
+            original.rename(member)
+        cp.finish(self.work, words, self.state())
+        self.assertEqual(self.state()["parent"], str(target))
+        self.assertFalse(capture.exists())
+
+    def test_publish_retry_rejects_linked_receipt_or_directory(self):
+        target = self.root / "G1"
+        receipt = {"generation": 1, "id": "pending", "parent": "G0"}
+        args = (self.parent, self.work / cp.UPPERS[0], self.parent, target, [], receipt)
+        cp.publish(*args)
+        for path in (target / "manifest.json", target):
+            saved = self.root / "saved"
+            path.rename(saved)
+            path.symlink_to(saved)
+            with self.assertRaisesRegex(
+                RuntimeError, "cannot validate published manifest"
+            ):
+                cp.publish(*args)
+            path.unlink()
+            saved.rename(path)
+
     def state(self):
         return json.loads((self.work / "state.json").read_text())
 

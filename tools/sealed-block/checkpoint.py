@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import struct
 import tempfile
 import time
@@ -231,17 +232,42 @@ def sync_dir(path):
         os.close(fd)
 
 
+def verify_publication(target, receipt, delta, capture):
+    # A matching receipt identifies the attempted rename. It cannot prove
+    # that the complete output is still present. Use the sealed inputs, so
+    # the retry needs neither the old parent nor a scan of the payload.
+    manifest = target / "manifest.json"
+    try:
+        if not stat.S_ISDIR(target.lstat().st_mode) or not stat.S_ISREG(
+            manifest.lstat().st_mode
+        ):
+            raise ValueError("expected a directory with a regular manifest")
+        published = json.loads(manifest.read_text())
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"cannot validate published manifest {manifest}: {e}") from e
+    if published != receipt:
+        raise FileExistsError("published generation conflicts with pending capture")
+    for name, source in (
+        ("overlay.ext4", delta),
+        ("memory", capture / "memory"),
+        ("vmstate", capture / "vmstate"),
+    ):
+        try:
+            member = (target / name).lstat()
+            expected = source.stat().st_size
+        except OSError as e:
+            raise RuntimeError(f"cannot validate published member {name}: {e}") from e
+        if (
+            not stat.S_ISREG(member.st_mode)
+            or member.st_size != expected
+            or expected == 0
+        ):
+            raise RuntimeError(f"invalid published member {name}")
+
+
 def publish(parent, delta, capture, target, ranges, receipt):
     if target.exists():
-        manifest = target / "manifest.json"
-        try:
-            published = json.loads(manifest.read_text())
-        except (OSError, ValueError) as e:
-            raise RuntimeError(
-                f"cannot validate published manifest {manifest}: {e}"
-            ) from e
-        if published != receipt:
-            raise FileExistsError("published generation conflicts with pending capture")
+        verify_publication(target, receipt, delta, capture)
         # A previous attempt may have renamed the complete generation but
         # failed to persist its directory entry. Retry before advancing state.
         sync_dir(target.parent)

@@ -112,7 +112,11 @@ The capture command waits for publication and local merge while the resumed
 guest runs. A concurrent capture receives a busy error before pause. If a
 post-resume job fails, retain the workspace and run `finish /xfs/B` using
 the same script. It checks the pending generation and publication identity
-before retrying. A failure on the next live generation still allows publication
+before retrying. After a rename, a retry checks the receipt and the type
+and size of the disk, RAM and vmstate files against the sealed inputs.
+Missing, truncated or symlinked members leave the capture pending. Keep
+published directories immutable. These metadata checks cannot detect
+same-size content changes. A failure on the next live generation still allows publication
 of the sealed generation. In that case `finish` skips any outstanding local
 merge and leaves the merged word unchanged.
 
