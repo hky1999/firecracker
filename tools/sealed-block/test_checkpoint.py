@@ -50,6 +50,80 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual((self.root / "diff").read_bytes(), b"a" * 4096 + bytes(4096))
         self.assertEqual(parent.read_bytes(), self.original)
 
+    def test_memory_diff_compares_bytes_and_preserves_zero_writes(self):
+        old, new = self.parent / "memory", self.work / "memory"
+        old.write_bytes(b"a" * 16384)
+        new.write_bytes(b"a" * 4096 + bytes(8192) + b"x" * 4096)
+        # Offset 4096 is a hole. Offset 8192 is an explicit zero write.
+        ranges = [(0, 4096), (8192, 8192)]
+        with patch.object(os, "posix_fadvise", side_effect=OSError) as hint:
+            self.assertEqual(cp.changed_pages(old, new, ranges), [[8192, 8192]])
+            hint.assert_called_once()
+        new.write_bytes(b"short")
+        with self.assertRaisesRegex(OSError, "short local"):
+            cp.changed_pages(old, new, ranges)
+
+    def test_memory_packing_bounds(self):
+        self.assertEqual(cp.packed_ranges([]), [])
+        changes = [(0, 4096), (8192, 4096), (16384, 4096)]
+        self.assertEqual(cp.packed_ranges(changes), [[0, 12288], [16384, 4096]])
+        changes = [(i * 32768, 16384) for i in range(300)]
+        packed = cp.packed_ranges(changes)
+        self.assertEqual(sum(n for _, n in packed), 300 * 16384 + (1 << 20))
+
+    def test_memory_mirror_is_optional_and_generation_bound(self):
+        capture = self.work / "capture-2"
+        capture.mkdir()
+        old, frozen = self.work / "memory.ref", capture / "memory"
+        old.write_bytes(b"a" * 16384)
+        frozen.write_bytes(b"x" * 4096 + bytes(8192) + b"a" * 4096)
+        ranges = [(0, 4096), (8192, 8192)]
+        original = (frozen, ranges, None)
+        stamp = cp.reference_stamp(old)
+        # Model a separate destination mount without requiring FUSE in CI.
+        with (
+            patch.object(cp, "data_ranges", return_value=ranges),
+            patch.object(
+                cp, "merge", side_effect=OSError(errno.ENOSPC, "full")
+            ) as merge,
+        ):
+            self.assertEqual(cp.plan_memory(capture, stamp[0], 16384, stamp), original)
+            self.assertEqual(cp.plan_memory(capture, -1, 16384, None), original)
+            self.assertEqual(
+                cp.plan_memory(capture, -1, 16384, stamp[:-1] + [0]), original
+            )
+            merge.assert_not_called()
+            self.assertEqual(cp.plan_memory(capture, -1, 16384, stamp), original)
+            merge.assert_called_once()
+            old.unlink()
+            self.assertEqual(cp.plan_memory(capture, -1, 16384, stamp), original)
+
+    def test_memory_mirror_fills_gaps_from_frozen_parent_only(self):
+        capture = self.work / "capture-2"
+        capture.mkdir()
+        old, frozen = self.work / "memory.ref", capture / "memory"
+        old.write_bytes(b"a" * 16384)
+        frozen.write_bytes(b"x" * 4096 + bytes(8192) + b"a" * 4096)
+        ranges = [(0, 4096), (8192, 8192)]
+        with old.open("rb") as src, (self.root / "probe").open("xb") as dst:
+            try:
+                fcntl.ioctl(dst.fileno(), cp.FICLONE, src.fileno())
+            except OSError as error:
+                if error.errno == errno.EOPNOTSUPP:
+                    self.skipTest("FICLONE unsupported on test filesystem")
+                raise
+        with patch.object(cp, "data_ranges", return_value=ranges):
+            src, packed, candidate = cp.plan_memory(
+                capture, -1, 16384, cp.reference_stamp(old)
+            )
+        self.assertIsNotNone(candidate)
+        self.assertEqual(src, candidate)
+        self.assertEqual(packed, [[0, 12288]])
+        self.assertEqual(
+            src.read_bytes(), b"x" * 4096 + b"a" * 4096 + bytes(4096) + b"a" * 4096
+        )
+        self.assertEqual(old.read_bytes(), b"a" * 16384)
+
     def test_init_failure_does_not_leave_a_claimable_workspace(self):
         path = self.root / "new"
         for module, method in ((cp.ctypes, "CDLL"), (fcntl, "ioctl")):
@@ -119,6 +193,28 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(words.get(4), 1)
         self.assertEqual(target.stat().st_ino, inode)
         self.assertFalse(capture.exists())
+        self.assert_committed(target)
+
+    def test_retry_after_reference_install_before_state_commit(self):
+        words, target = self.pending(False)
+        words.set(cp.VERIFIED, 1)
+        capture = self.work / "capture-1"
+        memory, candidate = capture / "memory", capture / "memory.ref"
+        candidate.write_bytes(memory.read_bytes())
+        with (
+            patch.object(
+                cp, "plan_memory", return_value=(memory, [(0, 8192)], candidate)
+            ),
+            patch.object(cp, "merge"),
+            patch.object(cp, "save_state", side_effect=OSError(errno.ENOSPC, "full")),
+            self.assertRaises(OSError),
+        ):
+            cp.finish(self.work, words, self.state())
+        self.assertTrue((self.work / "memory.ref").exists())
+        self.assertTrue(memory.exists())
+        self.assertNotIn("memory_ref", self.state())
+        cp.finish(self.work, words, self.state())
+        self.assertFalse((self.work / "memory.ref").exists())
         self.assert_committed(target)
 
     def test_first_publish_rejects_incomplete_capture(self):

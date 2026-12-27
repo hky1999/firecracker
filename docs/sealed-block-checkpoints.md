@@ -57,6 +57,32 @@ set of dirty pages written and the snapshot format follow the same rules.
    sectors from G0. C opens just its chosen complete generation. JuiceFS
    compaction and object traffic depend on the mount and chunk layout.
 
+## Reducing remote memory ranges
+
+KVM may conservatively dirty unchanged pages when a host page migration
+invalidates a mapping and the guest subsequently reads that page. The VMM
+still captures every dirty page. After resume and writer verification, the
+publisher can compare the allocated ranges of the frozen memory diff against
+one private local copy of the committed memory file (`memory.ref`). It uses
+byte equality, including explicit zero overwrites. Only this local file
+receives read-ahead hints, limited to 128 MiB of captured ranges per VM.
+The shared parent never needs to be read back for comparison.
+
+For a destination on another filesystem, a fully populated local capture
+can seed this cache via XFS cloning. Budget up to one guest RAM image per
+live workspace in addition to normal captures. The next candidate shares
+unchanged extents with the previous one. The publisher can join runs across
+gaps up to 16 KiB using this complete candidate. Extra bytes are capped at
+half the changed bytes and 1 MiB per generation. Sparse diff holes never
+supply gap data. The published image remains complete and independent.
+
+The workspace commits the file identity, size and change time together with
+the parent receipt. A missing or stale cache, a clone or comparison error,
+or a restored VM without a complete local capture uses the original sparse
+ranges. A publication replay can discard the cache. Same-filesystem
+publication keeps its direct copy path. No cache file is needed to restore
+a published snapshot.
+
 ## Mixed reads and pause latency
 
 The device waits for earlier write completions before resolving sector owners.

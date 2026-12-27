@@ -19,6 +19,7 @@ import struct
 import tempfile
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
 UPPERS = ("overlay.ext4", "upper.2", "upper.3")
@@ -213,6 +214,99 @@ def data_ranges(path):
             yield start, off - start
 
 
+def changed_pages(previous, frozen, ranges):
+    """Compare only allocated capture ranges, including explicit zero writes."""
+    changes = []
+    with previous.open("rb") as old, frozen.open("rb") as new:
+        # Issue scattered local reads together. Limit the amount queued per
+        # VM and leave the shared parent and untouched ranges alone.
+        budget = 128 << 20
+        with suppress(OSError):
+            for start, length in ranges:
+                size = min(budget, length)
+                os.posix_fadvise(old.fileno(), start, size, os.POSIX_FADV_WILLNEED)
+                budget -= size
+                if not budget:
+                    break
+        for start, length in ranges:
+            end = start + length
+            for pos in range(start, end, 1 << 20):
+                size = min(end - pos, 1 << 20)
+                a = os.pread(old.fileno(), size, pos)
+                b = os.pread(new.fileno(), size, pos)
+                if min(len(a), len(b)) != size:
+                    raise OSError("short local memory comparison")
+                if a == b:
+                    continue
+                for i in range(0, size, 4096):
+                    if a[i : i + 4096] == b[i : i + 4096]:
+                        continue
+                    count = min(size - i, 4096)
+                    if changes and sum(changes[-1]) == pos + i:
+                        changes[-1][1] += count
+                    else:
+                        changes.append([pos + i, count])
+    return changes
+
+
+def packed_ranges(changes):
+    """Bridge small gaps only when reading from the complete frozen image."""
+    budget = min(1 << 20, sum(length for _, length in changes) // 2)
+    packed = []
+    for start, length in changes:
+        if packed:
+            gap = start - sum(packed[-1])
+            if 0 <= gap <= min(budget, 16384):
+                packed[-1][1] += length + gap
+                budget -= gap
+                continue
+        packed.append([start, length])
+    return packed
+
+
+def reference_stamp(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("invalid local memory reference")
+    return [info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns]
+
+
+def plan_memory(capture, target_dev, size, stamp):
+    """Best-effort local mirror. Never compare against a remote parent."""
+    frozen = capture / "memory"
+    ranges = list(data_ranges(frozen))
+    if frozen.stat().st_dev == target_dev:
+        return frozen, ranges, None
+    previous = capture.parent / "memory.ref"
+    candidate = capture / "memory.ref"
+    try:
+        if ranges == [(0, size)]:
+            # Seed the mirror by cloning the already synced local Full.
+            base, changes = frozen, []
+        elif (
+            stamp is not None
+            and reference_stamp(previous) == stamp
+            and stamp[0] == frozen.stat().st_dev
+            and stamp[2] == size
+        ):
+            base = previous
+            changes = changed_pages(previous, frozen, ranges)
+        else:
+            return frozen, ranges, None
+        candidate.unlink(missing_ok=True)
+        # The same local XFS operation as the disk merge. Only this complete
+        # image may supply bytes between dirty ranges, never sparse diff holes.
+        merge(base, frozen, candidate, changes)
+        if base == previous:
+            return candidate, packed_ranges(changes), candidate
+        return frozen, ranges, candidate
+    except OSError:
+        # A cache miss or allocation failure must not consume the capture.
+        with suppress(OSError):
+            candidate.unlink(missing_ok=True)
+        return frozen, ranges, None
+
+
 def clone_range(src, dst, start, target, length):
     while length:
         n = os.copy_file_range(
@@ -231,7 +325,7 @@ def compose(parent, delta, path, ranges, size):
     ranges = list(ranges)
     # A local frozen file is already a suitable copy source. In particular
     # the first Full must not be packed, synced and copied again on XFS.
-    full = ranges == [(0, size)]
+    full = len(ranges) == 1 and tuple(ranges[0]) == (0, size)
     local = delta.stat().st_dev == path.parent.stat().st_dev
     if full or local:
         with delta.open("rb") as src, path.open("xb") as dst:
@@ -312,7 +406,9 @@ def verify_publication(target, receipt, sizes):
             raise RuntimeError(f"invalid published member {name}")
 
 
-def publish(parent, delta, capture, target, ranges, receipt, parent_id=None):
+def publish(
+    parent, delta, capture, target, ranges, receipt, parent_id=None, stamp=None
+):
     sizes = {
         "overlay.ext4": member_size(delta),
         "memory": member_size(capture / "memory"),
@@ -339,11 +435,14 @@ def publish(parent, delta, capture, target, ranges, receipt, parent_id=None):
     try:
         disk = "overlay.ext4"
         compose(parent / disk, delta, tmp / disk, ranges, sizes[disk])
+        source, memory_ranges, candidate = plan_memory(
+            capture, tmp.stat().st_dev, sizes["memory"], stamp
+        )
         compose(
             parent / "memory",
-            capture / "memory",
+            source,
             tmp / "memory",
-            data_ranges(capture / "memory"),
+            memory_ranges,
             sizes["memory"],
         )
         with (
@@ -360,6 +459,7 @@ def publish(parent, delta, capture, target, ranges, receipt, parent_id=None):
         sync_dir(tmp)
         tmp.rename(target)
         sync_dir(target.parent)
+        return candidate
     finally:
         if tmp.exists():
             shutil.rmtree(tmp)
@@ -527,6 +627,7 @@ def finish(work, words, state):
                 "parent": Path(state["parent"]).name,
             },
             state.get("parent_id"),
+            state.get("memory_ref"),
         )
         # The cut sealed g before any error in g + 1. A failed live drive
         # no longer needs a new local view. Never advance its merge watermark
@@ -534,8 +635,19 @@ def finish(work, words, state):
         if words.get(4) != g and not words.get(8):
             merge(work / MERGED[(g - 1) % 2], delta, work / MERGED[g % 2], ranges)
             words.set(4, g)
-        sent.result()
+        candidate = sent.result()
     committed = {"generation": g, "parent": str(target), "parent_id": pending["id"]}
+    # The stamp and the published parent advance in the same state rename.
+    # After a crash a mismatched or missing cache is always a safe miss.
+    reference = work / "memory.ref"
+    if candidate is not None:
+        with suppress(OSError):
+            candidate.replace(reference)
+            committed["memory_ref"] = reference_stamp(reference)
+    if "memory_ref" not in committed:
+        # Also remove an orphan installed before an interrupted state rename.
+        with suppress(OSError):
+            reference.unlink(missing_ok=True)
     try:
         save_state(work, committed)
     except OSError as error:
