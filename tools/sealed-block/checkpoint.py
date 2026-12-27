@@ -2,12 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reference single-writer coordinator for FC_SEALED_BLOCK_PATH on Linux."""
 
-import argparse
-import concurrent.futures
 import ctypes
 import errno
 import fcntl
-import http.client
 import json
 import mmap
 import os
@@ -16,9 +13,7 @@ import shutil
 import socket
 import stat
 import struct
-import tempfile
 import time
-import uuid
 from contextlib import suppress
 from pathlib import Path
 
@@ -126,17 +121,6 @@ class Words:
         return sectors
 
 
-class Connection(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__("localhost", timeout=120)
-        self.path = path
-
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(str(self.path))
-
-
 def verify_peer(peer, control):
     # Bind every connection (including resume) to the mapped inode. Even two
     # simultaneous captures with swapped sockets must fail before pause.
@@ -158,10 +142,20 @@ def verify_peer(peer, control):
 
 
 def api(sock, control, method, route, body):
-    conn = Connection(sock)
+    # Restore only needs workspace initialization. Avoid loading the CLI's
+    # HTTP stack in every process on the restore path.
+    import http.client
+
+    class Connection(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX)
+            self.sock.settimeout(self.timeout)
+            self.sock.connect(str(sock))
+            verify_peer(self.sock, control)
+
+    conn = Connection("localhost", timeout=120)
     try:
         conn.connect()
-        verify_peer(conn.sock, control)
         conn.request(
             method, route, json.dumps(body), {"Content-Type": "application/json"}
         )
@@ -409,6 +403,8 @@ def verify_publication(target, receipt, sizes):
 def publish(
     parent, delta, capture, target, ranges, receipt, parent_id=None, stamp=None
 ):
+    import tempfile
+
     sizes = {
         "overlay.ext4": member_size(delta),
         "memory": member_size(capture / "memory"),
@@ -491,6 +487,9 @@ def recover_preparation(work, words, state):
 
 
 def checkpoint(work, words, state, target, sock):
+    import http.client
+    import uuid
+
     recover_preparation(work, words, state)
     g = state["generation"] + 1
     if (
@@ -588,6 +587,8 @@ def verify_writers(work, words, g):
 
 
 def finish(work, words, state):
+    import concurrent.futures
+
     if recover_preparation(work, words, state):
         raise RuntimeError("no snapshot requested; retry capture")
     if "pending" not in state:
@@ -665,6 +666,8 @@ def finish(work, words, state):
 
 
 def main():
+    import argparse
+
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="action", required=True)
     create = subs.add_parser("init")
