@@ -923,6 +923,55 @@ pub fn create(
         .collect::<Result<Vec<_>, _>>()
 }
 
+// Automatic NUMA hint faults can invalidate KVM mappings. Reinstalling a
+// writable SPTE can then dirty a page even on a guest read. Request local
+// first-touch allocation explicitly for sealed DRAM to avoid these scans.
+// Keep explicit launcher policies and never require NUMA syscall access.
+pub(crate) fn prefer_local_dram(memory: &GuestMemoryMmap) {
+    let mut policy: libc::c_int = 0;
+    // SAFETY: The kernel only writes the calling thread's policy to this int.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_get_mempolicy,
+            &raw mut policy,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+        )
+    };
+    if ret != 0 || policy != libc::MPOL_DEFAULT {
+        return;
+    }
+    for region in memory.iter() {
+        let ram = &region.inner;
+        if !matches!(region.region_type, GuestRegionType::Dram)
+            || ram.flags() & (libc::MAP_PRIVATE | libc::MAP_HUGETLB) != libc::MAP_PRIVATE
+        {
+            continue;
+        }
+        // SAFETY: The region owns the mapped range. MPOL_LOCAL takes an
+        // empty nodemask. No pages are moved and no node is pinned.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_mbind,
+                ram.as_ptr(),
+                ram.size(),
+                libc::MPOL_LOCAL,
+                0usize,
+                0usize,
+                0usize,
+            )
+        };
+        if ret != 0 {
+            crate::logger::debug!(
+                "Guest RAM NUMA policy unchanged: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 /// Creates a GuestMemoryMmap with `size` in MiB backed by a memfd.
 pub fn memfd_backed(
     regions: &[(GuestAddress, usize)],
@@ -1313,6 +1362,61 @@ mod tests {
     use crate::test_utils::single_region_mem;
     use crate::utils::mib_to_bytes;
     use crate::vstate::memory::test_utils::into_region_ext;
+
+    #[test]
+    fn test_local_dram_policy_is_private_to_guest_ram() {
+        // linux/mempolicy.h, missing from libc's get_mempolicy bindings.
+        const MPOL_F_ADDR: libc::c_int = 1 << 1;
+        let regions = [(GuestAddress(0), host_page_size())];
+        let private =
+            into_region_ext(anonymous(regions.into_iter(), true, HugePageConfig::None).unwrap());
+        let shared = into_region_ext(memfd_backed(&regions, true, HugePageConfig::None).unwrap());
+        let policy = |addr: *mut u8| {
+            let mut mode: libc::c_int = 0;
+            let flags = if addr.is_null() { 0 } else { MPOL_F_ADDR };
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_get_mempolicy,
+                    &raw mut mode,
+                    0usize,
+                    0usize,
+                    addr,
+                    flags,
+                )
+            };
+            (ret == 0).then_some(mode)
+        };
+        let guest = private.iter().next().unwrap().inner.as_ptr();
+        let other = shared.iter().next().unwrap().inner.as_ptr();
+        let inherited = policy(std::ptr::null_mut());
+        let before_guest = policy(guest);
+        let before = policy(other);
+        prefer_local_dram(&shared);
+        prefer_local_dram(&private);
+        assert_eq!(policy(other), before);
+        assert_eq!(policy(std::ptr::null_mut()), inherited);
+
+        // NUMA may be disabled or filtered independently of get_mempolicy.
+        if inherited == Some(libc::MPOL_DEFAULT) {
+            let actual = policy(guest);
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_mbind,
+                    guest,
+                    host_page_size(),
+                    libc::MPOL_LOCAL,
+                    0usize,
+                    0usize,
+                    0usize,
+                )
+            };
+            if ret == 0 {
+                assert_eq!(actual, policy(guest));
+            }
+        } else {
+            assert_eq!(policy(guest), before_guest);
+        }
+    }
 
     #[test]
     fn test_anonymous() {

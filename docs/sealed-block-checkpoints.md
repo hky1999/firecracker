@@ -5,6 +5,19 @@ untouched sectors on demand from an immutable JuiceFS disk. All guest writes
 land on XFS. The host resumes the guest before scanning the sealed dirty bank,
 compacting the local view, or publishing disk and memory to shared storage.
 
+On boot and restore with a sealed drive, Firecracker requests explicit
+local first-touch allocation (`MPOL_LOCAL`) for private guest DRAM when the
+launching thread uses the default NUMA policy. This avoids Linux automatic
+NUMA hint scans on these mappings. Rebuilding a writable KVM mapping after
+a scan can otherwise mark unchanged pages dirty, even on a guest read.
+The trade-off is losing automatic page migration on these ranges. The
+request never pins a node or migrates resident pages. Shared, hugetlb and
+hotplug mappings keep their original policy. Firecracker keeps the default
+behavior when the NUMA calls return an error. An outer syscall filter must
+allow `get_mempolicy` and `mbind` or return an error instead of killing the
+process. Both calls precede Firecracker's VMM filter. Dirty logging, the
+set of dirty pages written and the snapshot format follow the same rules.
+
 ## How a generation is captured
 
 1. Restore B from G0's vmstate, memory file and read-only disk. Keep a

@@ -272,6 +272,9 @@ pub fn build_microvm_for_boot(
     )?;
 
     let guest_memory = kvm_vm.guest_memory();
+    if writer_sync.is_some() {
+        crate::vstate::memory::prefer_local_dram(guest_memory);
+    }
     let entry_point = load_kernel(&boot_config.kernel_file, guest_memory)?;
     let initrd = InitrdConfig::from_config(boot_config, guest_memory)?;
 
@@ -583,6 +586,9 @@ pub fn build_microvm_from_snapshot(
         DeviceManager::restore(device_ctor_args, &microvm_state.device_states)?;
     let writer_sync = prepare_sealed_drive(vm_resources, seccomp_filters)?;
 
+    if writer_sync.is_some() {
+        crate::vstate::memory::prefer_local_dram(kvm_vm.guest_memory());
+    }
     let vmm = Vmm {
         instance_info: instance_info.clone(),
         machine_config: vm_resources.machine_config.clone(),
