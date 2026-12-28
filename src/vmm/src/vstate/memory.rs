@@ -931,13 +931,18 @@ pub(crate) fn dump_fresh_full(memory: &GuestMemoryMmap, file: &mut File) -> io::
 
     // Inspect paused memory in cache-sized pieces. Most occupied chunks
     // need only a short prefix check before writing directly from the VM.
-    const BLOCK: usize = 1 << 20;
+    // Detect holes at a finer granularity than data writes. Coalesce
+    // adjacent occupied blocks and seek only once per run of holes.
+    const BLOCK: usize = 128 << 10;
+    const MAX_WRITE: usize = 8 << 20;
     let mut buf = vec![0_u8; 32 << 10];
     for (slot, plugged) in memory.iter().flat_map(|region| region.slots()) {
         if !plugged {
             file.seek_relative(i64::try_from(slot.slice.len()).map_err(io::Error::other)?)?;
             continue;
         }
+        let mut cursor = 0;
+        let mut data_start = 0;
         for start in (0..slot.slice.len()).step_by(BLOCK) {
             let n = (slot.slice.len() - start).min(BLOCK);
             let part = slot.slice.subslice(start, n).map_err(io::Error::other)?;
@@ -958,11 +963,30 @@ pub(crate) fn dump_fresh_full(memory: &GuestMemoryMmap, file: &mut File) -> io::
                     break;
                 }
             }
-            if empty {
-                file.seek_relative(i64::try_from(n).map_err(io::Error::other)?)?;
-            } else {
-                file.write_all_volatile(&part).map_err(io::Error::other)?;
+            let next = start + n;
+            if !empty && next - data_start < MAX_WRITE && next < slot.slice.len() {
+                continue;
             }
+            let end = if empty { start } else { next };
+            if data_start < end {
+                if cursor < data_start {
+                    file.seek_relative(
+                        i64::try_from(data_start - cursor).map_err(io::Error::other)?,
+                    )?;
+                }
+                let data = slot
+                    .slice
+                    .subslice(data_start, end - data_start)
+                    .map_err(io::Error::other)?;
+                file.write_all_volatile(&data).map_err(io::Error::other)?;
+                cursor = end;
+            }
+            data_start = next;
+        }
+        if cursor < slot.slice.len() {
+            file.seek_relative(
+                i64::try_from(slot.slice.len() - cursor).map_err(io::Error::other)?,
+            )?;
         }
     }
     Ok(())
@@ -1706,6 +1730,7 @@ mod tests {
         let regions = [
             (GuestAddress(0), 2 * block + page),
             (GuestAddress(4 * block as u64), 3 * block),
+            (GuestAddress(8 * block as u64), 10 * block + page),
         ];
         let memory =
             into_region_ext(anonymous(regions.into_iter(), true, HugePageConfig::None).unwrap());
@@ -1720,6 +1745,16 @@ mod tests {
                 .write_slice(&[1], GuestAddress(offset as u64))
                 .unwrap();
         }
+        // A leading hole, a contiguous run longer than one write,
+        // a gap and a short final data block in the same slot.
+        for offset in (9 * block..17 * block + page).step_by(128 << 10) {
+            memory
+                .write_slice(&[2], GuestAddress(offset as u64))
+                .unwrap();
+        }
+        memory
+            .write_slice(&[3], GuestAddress((18 * block + page - 1) as u64))
+            .unwrap();
         let mut dense = TempFile::new().unwrap().into_file();
         memory.dump(&mut dense).unwrap();
         let mut sparse = TempFile::new().unwrap().into_file();
