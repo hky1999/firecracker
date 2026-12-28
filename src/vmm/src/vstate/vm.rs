@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
@@ -636,7 +637,14 @@ impl KvmVm {
         // Skipping zeros is safe only for a freshly created Full. Never
         // punch holes in a base that the guest might itself be mapping.
         let sparse = sealed && snapshot_type == SnapshotType::Full && !file_existed;
+        // Local clone-only publication does not need these pages cached. The
+        // launcher checks direct I/O alignment on the capture filesystem.
+        // Diffs and shared uploads are read back by the publisher.
+        let direct = sparse
+            && std::env::var_os("FC_SEALED_FULL_DIRECT").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
         let mut file = OpenOptions::new()
+            .custom_flags(if direct { libc::O_DIRECT } else { 0 })
             .write(true)
             .create(true)
             .create_new(sparse)

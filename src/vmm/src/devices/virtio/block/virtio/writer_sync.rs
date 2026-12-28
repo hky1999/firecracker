@@ -71,7 +71,7 @@ impl WriterSync {
                     return;
                 }
                 while let Ok((generation, state, memory)) = receiver.recv() {
-                    // Only finish knows when resume has returned, or that no
+                    // The host signals after resume returns, or when no
                     // resume is planned. Sleep only while a capture is pending.
                     let start = Instant::now();
                     while control.load(SYNC_REQUEST) != generation

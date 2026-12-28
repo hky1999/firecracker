@@ -33,9 +33,10 @@ set of dirty pages written and the snapshot format follow the same rules.
    save vmstate and a sparse KVM dirty-memory diff on local storage, advance
    the write generation, then resume. A device error prevents the cut.
    With `deferred_sync: true`, a filtered VMM worker retains the original
-   writable vmstate and memory files. The coordinator calls `finish` after
-   resume, or before stopping a VM that will stay paused. This triggers
-   both fsyncs and waits for the matching generation before merge or publish.
+   writable vmstate and memory files. After guest handoff, or before stopping
+   a VM that will stay paused, sandboxd signals the worker to start both
+   fsyncs. The coordinator's `finish` can request the same sync independently
+   and always waits for the matching receipt before merge or publication.
    Reopening a file could miss a writeback error recorded for its writer.
    Synchronous requests still fsync both files before reporting success.
 3. In the background, clone the previous cumulative local view into the
@@ -70,8 +71,16 @@ The shared parent never needs to be read back for comparison.
 
 For a destination on another filesystem, a complete local capture
 can seed this cache via XFS cloning. For a new sealed Full, the paused VMM
-checks RAM in chunks up to 1 MiB and leaves zero chunks sparse. Existing
-outputs still get dense writes. The fresh-boot publisher marks the Full in
+checks RAM in 128 KiB chunks and leaves zero chunks sparse. It batches
+contiguous occupied chunks into writes of up to 8 MiB. Existing
+outputs still get dense writes. For clone-only local publication sandboxd
+may set `FC_SEALED_FULL_DIRECT=1` after verifying direct I/O alignment on
+the capture filesystem. This opens only a newly created sealed Full memory
+file with `O_DIRECT`. The sync receipt remains mandatory. Shared uploads
+read the local image, so sandboxd keeps it buffered. Diffs, VM state, and
+the guest block device keep their existing I/O policies.
+
+The fresh-boot publisher marks the Full in
 the pending record so a hole supplies zeros during upload. A Diff inherits
 holes from its parent and still writes explicit zeros over inherited data.
 In the worst case, budget one guest RAM image per live workspace in addition
