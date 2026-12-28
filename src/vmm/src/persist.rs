@@ -274,6 +274,7 @@ pub fn create_snapshot(
                 defer_sync,
                 &virtio_fs_dirty_ranges,
                 has_virtio_fs,
+                generation.is_some(),
             )?;
             // Queue memory is modified outside the normal dirty accounting.
             vmm.device_manager

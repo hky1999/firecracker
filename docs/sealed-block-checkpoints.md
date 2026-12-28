@@ -68,9 +68,14 @@ byte equality, including explicit zero overwrites. Only this local file
 receives read-ahead hints, limited to 128 MiB of captured ranges per VM.
 The shared parent never needs to be read back for comparison.
 
-For a destination on another filesystem, a fully populated local capture
-can seed this cache via XFS cloning. Budget up to one guest RAM image per
-live workspace in addition to normal captures. The next candidate shares
+For a destination on another filesystem, a complete local capture
+can seed this cache via XFS cloning. For a new sealed Full, the paused VMM
+checks RAM in chunks up to 1 MiB and leaves zero chunks sparse. Existing
+outputs still get dense writes. The fresh-boot publisher marks the Full in
+the pending record so a hole supplies zeros during upload. A Diff inherits
+holes from its parent and still writes explicit zeros over inherited data.
+In the worst case, budget one guest RAM image per live workspace in addition
+to normal captures. The next candidate shares
 unchanged extents with the previous one. The publisher can join runs across
 gaps up to 16 KiB using this complete candidate. Extra bytes are capped at
 half the changed bytes and 1 MiB per generation. Sparse diff holes never

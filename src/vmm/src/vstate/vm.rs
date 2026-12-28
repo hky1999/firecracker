@@ -613,6 +613,7 @@ impl KvmVm {
         defer_sync: bool,
         external_dirty_ranges: &[MemoryRange],
         include_kvm_dirty: bool,
+        sealed: bool,
     ) -> Result<File, CreateSnapshotError> {
         use self::CreateSnapshotError::*;
 
@@ -632,9 +633,13 @@ impl KvmVm {
             return Err(BaseMemoryFileMissing(mem_file_path.to_path_buf()));
         }
 
+        // Skipping zeros is safe only for a freshly created Full. Never
+        // punch holes in a base that the guest might itself be mapping.
+        let sparse = sealed && snapshot_type == SnapshotType::Full && !file_existed;
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
+            .create_new(sparse)
             .truncate(false)
             .open(mem_file_path)
             .map_err(|err| MemoryBackingFile("open", err))?;
@@ -693,7 +698,12 @@ impl KvmVm {
                 .map_err(|e| MemoryBackingFile("write_all_at", e))?;
             }
             SnapshotType::Full => {
-                self.guest_memory().dump(&mut file)?;
+                if sparse {
+                    crate::vstate::memory::dump_fresh_full(self.guest_memory(), &mut file)
+                        .map_err(|e| MemoryBackingFile("write sparse full", e))?;
+                } else {
+                    self.guest_memory().dump(&mut file)?;
+                }
                 self.reset_dirty_bitmap();
                 self.guest_memory().reset_dirty();
                 if include_kvm_dirty {

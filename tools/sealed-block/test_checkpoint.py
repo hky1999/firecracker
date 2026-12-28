@@ -71,6 +71,42 @@ class CaptureTest(unittest.TestCase):
         packed = cp.packed_ranges(changes)
         self.assertEqual(sum(n for _, n in packed), 300 * 16384 + (1 << 20))
 
+    def test_full_holes_supply_zeros_only_for_a_known_full(self):
+        capture = self.work / "capture-1"
+        capture.mkdir()
+        frozen = capture / "memory"
+        published = self.root / "published"
+        size = 4 << 20
+        with frozen.open("xb") as out:
+            out.seek(1 << 20)
+            out.write(b"x" * 4096)
+            out.truncate(size)
+        with frozen.open("rb") as src, published.open("xb") as dst:
+            cp.upload_full(src, dst, size)
+        self.assertEqual(published.read_bytes(), frozen.read_bytes())
+        dev = frozen.stat().st_dev
+        ranges = list(cp.data_ranges(frozen))
+        self.assertEqual(cp.plan_memory(capture, dev, size, None)[1], ranges)
+        full_ranges = cp.plan_memory(capture, dev, size, None, full_memory=True)[1]
+        self.assertEqual(full_ranges, [(0, size)])
+        parent = self.root / "nonzero"
+        parent.write_bytes(b"a" * size)
+        cp.compose(parent, frozen, self.root / "full", full_ranges, size)
+        cp.compose(parent, frozen, self.root / "diff", ranges, size)
+        self.assertEqual((self.root / "full").read_bytes(), frozen.read_bytes())
+        expected = bytearray(parent.read_bytes())
+        for start, length in ranges:
+            expected[start : start + length] = frozen.read_bytes()[
+                start : start + length
+            ]
+        self.assertEqual((self.root / "diff").read_bytes(), expected)
+        with (
+            frozen.open("rb") as src,
+            (self.root / "bad").open("xb") as dst,
+            self.assertRaises(OSError),
+        ):
+            cp.upload_full(src, dst, size - 1)
+
     def test_memory_mirror_is_optional_and_generation_bound(self):
         capture = self.work / "capture-2"
         capture.mkdir()

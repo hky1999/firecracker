@@ -923,6 +923,41 @@ pub fn create(
         .collect::<Result<Vec<_>, _>>()
 }
 
+/// Dump paused RAM into a new, pre-sized file. Compare the actual guest
+/// bytes, including swapped and file-backed pages. Unplugged slots occupy
+/// file offsets just as in a regular dump. Never apply this to dirty runs.
+pub(crate) fn dump_fresh_full(memory: &GuestMemoryMmap, file: &mut File) -> io::Result<()> {
+    use std::io::{Seek, Write};
+
+    let mut buf = vec![0_u8; 1 << 20];
+    for (slot, plugged) in memory.iter().flat_map(|region| region.slots()) {
+        if !plugged {
+            file.seek_relative(i64::try_from(slot.slice.len()).map_err(io::Error::other)?)?;
+            continue;
+        }
+        for start in (0..slot.slice.len()).step_by(buf.len()) {
+            let n = (slot.slice.len() - start).min(buf.len());
+            let part = slot.slice.subslice(start, n).map_err(io::Error::other)?;
+            let bytes = &mut buf[..n];
+            if part.copy_to(bytes) != n {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            // A word reduction avoids byte-at-a-time libc comparisons for
+            // large untouched regions in the static musl build.
+            let (words, tail) = bytes.as_chunks::<8>();
+            let bits = words
+                .iter()
+                .fold(0, |bits, word| bits | u64::from_ne_bytes(*word));
+            if bits == 0 && tail.iter().all(|&b| b == 0) {
+                file.seek_relative(i64::try_from(n).map_err(io::Error::other)?)?;
+            } else {
+                file.write_all(bytes)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 // Automatic NUMA hint faults can invalidate KVM mappings. Reinstalling a
 // writable SPTE can then dirty a page even on a guest read. Request local
 // first-touch allocation explicitly for sealed DRAM to avoid these scans.
@@ -1652,6 +1687,39 @@ mod tests {
 
         let actual_memory_state = guest_memory.describe();
         assert_eq!(expected_memory_state, actual_memory_state);
+    }
+
+    #[test]
+    fn test_fresh_full_matches_dense_dump() {
+        let block = 1 << 20;
+        let page = host_page_size();
+        let regions = [
+            (GuestAddress(0), 2 * block + page),
+            (GuestAddress(4 * block as u64), 3 * block),
+        ];
+        let memory =
+            into_region_ext(anonymous(regions.into_iter(), true, HugePageConfig::None).unwrap());
+        for offset in [block, 2 * block - 1, 2 * block, 5 * block] {
+            memory
+                .write_slice(&[1], GuestAddress(offset as u64))
+                .unwrap();
+        }
+        let mut dense = TempFile::new().unwrap().into_file();
+        memory.dump(&mut dense).unwrap();
+        let mut sparse = TempFile::new().unwrap().into_file();
+        sparse.set_len(dense.metadata().unwrap().len()).unwrap();
+        dump_fresh_full(&memory, &mut sparse).unwrap();
+        assert_eq!(
+            sparse.stream_position().unwrap(),
+            dense.stream_position().unwrap()
+        );
+        let contents = |mut f: File| {
+            let mut bytes = Vec::new();
+            f.rewind().unwrap();
+            f.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        assert_eq!(contents(dense), contents(sparse));
     }
 
     #[test]

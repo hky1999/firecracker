@@ -265,10 +265,11 @@ def reference_stamp(path):
     return [info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns]
 
 
-def plan_memory(capture, target_dev, size, stamp):
+def plan_memory(capture, target_dev, size, stamp, full_memory=False):
     """Best-effort local mirror. Never compare against a remote parent."""
     frozen = capture / "memory"
-    ranges = list(data_ranges(frozen))
+    # Only a known Full can supply zeros from holes. A Diff inherits them.
+    ranges = [(0, size)] if full_memory else list(data_ranges(frozen))
     if frozen.stat().st_dev == target_dev:
         return frozen, ranges, None
     previous = capture.parent / "memory.ref"
@@ -313,6 +314,21 @@ def clone_range(src, dst, start, target, length):
         length -= n
 
 
+def upload_full(src, dst, size):
+    """Preserve holes in a complete local capture on a new destination."""
+    if os.fstat(src.fileno()).st_size != size:
+        raise OSError("incorrect frozen file size")
+    for start, length in data_ranges(Path(src.name)):
+        src.seek(start)
+        dst.seek(start)
+        while length:
+            data = src.read(min(length, 1 << 20))
+            if not data or dst.write(data) != len(data):
+                raise OSError("short full copy")
+            length -= len(data)
+    dst.truncate(size)
+
+
 def compose(parent, delta, path, ranges, size):
     if member_size(parent) != size:
         raise RuntimeError(f"invalid {path.name} size relative to parent")
@@ -333,7 +349,7 @@ def compose(parent, delta, path, ranges, size):
                     clone_range(src, dst, off, off, length)
             else:
                 # A complete overwrite needs only one sequential upload.
-                shutil.copyfileobj(src, dst, 1 << 20)
+                upload_full(src, dst, size)
                 dst.flush()
                 if os.fstat(dst.fileno()).st_size != size:
                     raise OSError("short frozen range")
@@ -401,7 +417,15 @@ def verify_publication(target, receipt, sizes):
 
 
 def publish(
-    parent, delta, capture, target, ranges, receipt, parent_id=None, stamp=None
+    parent,
+    delta,
+    capture,
+    target,
+    ranges,
+    receipt,
+    parent_id=None,
+    stamp=None,
+    full_memory=False,
 ):
     import tempfile
 
@@ -432,7 +456,7 @@ def publish(
         disk = "overlay.ext4"
         compose(parent / disk, delta, tmp / disk, ranges, sizes[disk])
         source, memory_ranges, candidate = plan_memory(
-            capture, tmp.stat().st_dev, sizes["memory"], stamp
+            capture, tmp.stat().st_dev, sizes["memory"], stamp, full_memory
         )
         compose(
             parent / "memory",
@@ -629,6 +653,7 @@ def finish(work, words, state):
             },
             state.get("parent_id"),
             state.get("memory_ref"),
+            pending.get("full_memory", False),
         )
         # The cut sealed g before any error in g + 1. A failed live drive
         # no longer needs a new local view. Never advance its merge watermark
