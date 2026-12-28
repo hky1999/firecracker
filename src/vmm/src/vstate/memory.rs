@@ -927,31 +927,41 @@ pub fn create(
 /// bytes, including swapped and file-backed pages. Unplugged slots occupy
 /// file offsets just as in a regular dump. Never apply this to dirty runs.
 pub(crate) fn dump_fresh_full(memory: &GuestMemoryMmap, file: &mut File) -> io::Result<()> {
-    use std::io::{Seek, Write};
+    use std::io::Seek;
 
-    let mut buf = vec![0_u8; 1 << 20];
+    // Inspect paused memory in cache-sized pieces. Most occupied chunks
+    // need only a short prefix check before writing directly from the VM.
+    const BLOCK: usize = 1 << 20;
+    let mut buf = vec![0_u8; 32 << 10];
     for (slot, plugged) in memory.iter().flat_map(|region| region.slots()) {
         if !plugged {
             file.seek_relative(i64::try_from(slot.slice.len()).map_err(io::Error::other)?)?;
             continue;
         }
-        for start in (0..slot.slice.len()).step_by(buf.len()) {
-            let n = (slot.slice.len() - start).min(buf.len());
+        for start in (0..slot.slice.len()).step_by(BLOCK) {
+            let n = (slot.slice.len() - start).min(BLOCK);
             let part = slot.slice.subslice(start, n).map_err(io::Error::other)?;
-            let bytes = &mut buf[..n];
-            if part.copy_to(bytes) != n {
-                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            let mut empty = true;
+            for offset in (0..n).step_by(buf.len()) {
+                let len = (n - offset).min(buf.len());
+                let piece = part.subslice(offset, len).map_err(io::Error::other)?;
+                let bytes = &mut buf[..len];
+                if piece.copy_to(bytes) != len {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                let (words, tail) = bytes.as_chunks::<8>();
+                let bits = words
+                    .iter()
+                    .fold(0, |bits, word| bits | u64::from_ne_bytes(*word));
+                if bits != 0 || tail.iter().any(|&b| b != 0) {
+                    empty = false;
+                    break;
+                }
             }
-            // A word reduction avoids byte-at-a-time libc comparisons for
-            // large untouched regions in the static musl build.
-            let (words, tail) = bytes.as_chunks::<8>();
-            let bits = words
-                .iter()
-                .fold(0, |bits, word| bits | u64::from_ne_bytes(*word));
-            if bits == 0 && tail.iter().all(|&b| b == 0) {
+            if empty {
                 file.seek_relative(i64::try_from(n).map_err(io::Error::other)?)?;
             } else {
-                file.write_all(bytes)?;
+                file.write_all_volatile(&part).map_err(io::Error::other)?;
             }
         }
     }
@@ -1699,7 +1709,13 @@ mod tests {
         ];
         let memory =
             into_region_ext(anonymous(regions.into_iter(), true, HugePageConfig::None).unwrap());
-        for offset in [block, 2 * block - 1, 2 * block, 5 * block] {
+        for offset in [
+            block,
+            2 * block - 1,
+            2 * block + page - 1,
+            5 * block + (32 << 10),
+            7 * block - 1,
+        ] {
             memory
                 .write_slice(&[1], GuestAddress(offset as u64))
                 .unwrap();
