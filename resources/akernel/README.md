@@ -16,6 +16,11 @@ from the Amazon Linux sources.
 version and the Amazon Linux kernel inputs. `kernel/akernel.config` is appended
 to Firecracker's upstream 6.1 guest configuration before `make olddefconfig`.
 
+Both guest profiles require built-in TCP socket diagnostics and
+`CONFIG_INET_DIAG_DESTROY`. The sandboxd guest agent uses them to retire
+connections to obsolete peers when a restored VM changes its address.
+Verify the paired agent and kernel with an open connection across restore.
+
 Candidate and promotion workflows deliberately form a two-step release:
 
 1. `AKernel Firecracker candidate` builds and uploads an expiring artifact.
